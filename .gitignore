@@ -1,4 +1,3 @@
-# 构建产物与本地工具链（便携版体积过大，不入库；请自行安装 JDK/Maven/Node）
 tools/
 frontend/node_modules/
 frontend/dist/
@@ -8,21 +7,16 @@ data/
 dist/*.tar
 docker/extra/
 
-# IDEA / VS Code
 .idea/
 *.iml
 .vscode/
 
-# 系统文件
 .DS_Store
 Thumbs.db
 *.log
 
-# 内部工作记录（不发布）
 .workbuddy/
 
-# 本地测试记录（仅保留在本地，不入库）
 TEST_REPORT.md
 
-# 演示临时目录（含密钥，禁止提交）
 .demo/
