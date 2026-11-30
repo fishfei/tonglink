@@ -241,12 +241,13 @@ backend/
 | `metric_point` | ts, flow_id, node_id, tags, values | 采集数据样本，同上 |
 | `ai_conversation` / `ai_message` | id, user_id, role, content_json, created_at | AI 会话历史 |
 | `audit_log` | id, actor, action, target, ip, ts | 安全审计 |
+| `retention_settings` | id(default), days, updated_at | 执行日志保留天数，默认 7 天 |
 
 ### 4.2 关键约定
 
 - 流程定义用 TEXT 字段整体存储 JSON 字符串（`graph_json` / `published_graph_json`），结构见第 5 节；避免为节点配置建几十张表。SQLite 与 PostgreSQL 通用 DDL，实体层做 JSON 序列化/反序列化。
 - 执行输入/输出超过 64KB 时写入 MinIO（或轻量模式的本地目录），`execution_node` 只存引用；小数据直接内联。
-- `execution_log` 与 `metric_point` 在两种库下均为普通表 + 时间索引，按保留策略定时清理；TimescaleDB hypertable 与连续聚合属可选增强，当前未启用。
+- `execution_log` 与 `metric_point` 在两种库下均为普通表 + 时间索引。执行日志按保留策略清理：`RetentionService` 每天凌晨 3 点（Asia/Shanghai）删除超过保留期的执行，级联清理 `execution_log`/`execution_node`/`execution_graph`/`execution_input`/`execution_wait` 与 `metric_point`；保留天数默认 7 天，可在「设置 → 数据保留」页修改或手动触发清理。TimescaleDB hypertable 与连续聚合属可选增强，当前未启用。
 - 所有表带 `created_at` / `updated_at`，主键用 `varchar(32)` 的 ULID（前端友好、可排序）。
 
 ---

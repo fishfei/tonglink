@@ -217,5 +217,9 @@ export const api = {
   aiSettings: () => request.get('/ai/settings'),
   saveAiSettings: (data: any) => request.put('/ai/settings', data),
   testAiSettings: (data: any) => request.post('/ai/settings/test', data, { timeout: AI_TIMEOUT }),
-  resetAiSettings: () => request.post('/ai/settings/reset')
+  resetAiSettings: () => request.post('/ai/settings/reset'),
+
+  retention: () => request.get('/retention'),
+  saveRetention: (days: number) => request.put('/retention', { days }),
+  cleanRetention: () => request.post('/retention/clean')
 }

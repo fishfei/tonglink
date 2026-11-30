@@ -16,6 +16,13 @@ const active = ref<any>({ active: false, activeProvider: 'local', activeSource: 
 const apiKeyMask = ref('—')
 const hasApiKey = ref(false)
 
+// 数据保留
+const retention = ref<any>({ days: 7, minDays: 1, maxDays: 3650, pending: {}, range: {} })
+const retentionLoading = ref(false)
+const retentionSaving = ref(false)
+const cleaning = ref(false)
+const retentionDays = ref(7)
+
 const currentPreset = computed(() => presets.value.find(p => p.key === form.provider))
 const isLocal = computed(() => form.provider === 'local')
 const keyPlaceholder = computed(() => hasApiKey.value ? '已保存密钥，留空则不修改' : '请输入 API Key')
@@ -118,7 +125,51 @@ async function reset() {
   await load()
 }
 
-onMounted(load)
+async function loadRetention() {
+  retentionLoading.value = true
+  try {
+    retention.value = await api.retention() as any
+    retentionDays.value = retention.value.days ?? 7
+  } finally {
+    retentionLoading.value = false
+  }
+}
+
+async function saveRetention() {
+  const days = Number(retentionDays.value)
+  if (!Number.isInteger(days) || days < (retention.value.minDays ?? 1) || days > (retention.value.maxDays ?? 3650)) {
+    ElMessage.warning(`保留天数需为 ${retention.value.minDays ?? 1}–${retention.value.maxDays ?? 3650} 之间的整数`)
+    return
+  }
+  retentionSaving.value = true
+  try {
+    retention.value = await api.saveRetention(days) as any
+    retentionDays.value = retention.value.days ?? days
+    ElMessage.success('保留天数已保存')
+  } finally {
+    retentionSaving.value = false
+  }
+}
+
+async function cleanNow() {
+  const pending = retention.value.pending?.executions ?? 0
+  await ElMessageBox.confirm(
+    `将立即删除 ${retention.value.days} 天前的执行记录及节点、日志、指标数据（约 ${pending} 条执行）。此操作不可恢复，确认继续？`,
+    '立即清理', { type: 'warning', confirmButtonText: '确认清理' })
+  cleaning.value = true
+  try {
+    const result: any = await api.cleanRetention()
+    ElMessage.success(`清理完成：删除 ${result.executions ?? 0} 条执行、${result.metrics ?? 0} 条指标`)
+    await loadRetention()
+  } finally {
+    cleaning.value = false
+  }
+}
+
+onMounted(() => {
+  load()
+  loadRetention()
+})
 </script>
 
 <template>
@@ -195,6 +246,46 @@ onMounted(load)
         <li>设置保存后立即生效；大模型调用失败时自动回退本地规则引擎，不影响流程运行。</li>
       </ul>
     </div>
+      </el-tab-pane>
+
+      <el-tab-pane label="数据保留" name="retention">
+        <div v-loading="retentionLoading" class="card">
+          <div class="section-label">执行日志清理策略</div>
+          <el-alert type="info" :closable="false" show-icon style="margin-bottom:16px"
+                    title="定时任务每天凌晨 3 点自动清理过期执行数据；修改保留天数后，下次清理即按新值执行。" />
+          <el-form label-position="top">
+            <el-form-item label="保留天数">
+              <el-input-number v-model="retentionDays" :min="retention.minDays ?? 1"
+                               :max="retention.maxDays ?? 3650" :step="1" />
+              <div class="field-hint">保留最近 N 天的执行记录、节点输入输出、运行日志与采集指标，超出的自动删除。默认 7 天。</div>
+            </el-form-item>
+          </el-form>
+          <div class="actions">
+            <el-button type="primary" :loading="retentionSaving" @click="saveRetention">保存设置</el-button>
+            <el-button :loading="cleaning" @click="cleanNow">立即清理</el-button>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <div class="section-label">当前状态</div>
+          <el-descriptions :column="2" border size="small">
+            <el-descriptions-item label="下次自动清理">{{ retention.nextCleanAt || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="上次清理">{{ retention.lastCleanAt || '尚未执行' }}</el-descriptions-item>
+            <el-descriptions-item label="待清理执行">{{ retention.pending?.executions ?? 0 }} 条</el-descriptions-item>
+            <el-descriptions-item label="待清理指标">{{ retention.pending?.metrics ?? 0 }} 条</el-descriptions-item>
+            <el-descriptions-item label="最早执行">{{ retention.range?.earliest || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="最近执行">{{ retention.range?.latest || '—' }}</el-descriptions-item>
+          </el-descriptions>
+        </div>
+
+        <div class="card tips" style="margin-top:16px">
+          <div class="section-label">说明</div>
+          <ul>
+            <li>清理范围：执行主记录、节点时间线（含输入输出 JSON）、运行日志、流程图快照、外部触发消息、延时断点与采集指标。</li>
+            <li>按执行开始时间判断，只删除超过保留天数的历史数据；正在运行的执行不会被提前删除。</li>
+            <li>清理不可恢复，请在保存前确认保留天数；「立即清理」会二次确认。</li>
+          </ul>
+        </div>
       </el-tab-pane>
     </el-tabs>
   </div>

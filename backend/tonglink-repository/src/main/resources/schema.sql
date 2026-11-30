@@ -193,6 +193,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
   ts TEXT
 );
 
+-- 执行日志保留策略：单行记录（id 固定 default），days 为保留天数，默认 7 天。
+CREATE TABLE IF NOT EXISTS retention_settings (
+  id VARCHAR(32) PRIMARY KEY,
+  days INTEGER NOT NULL DEFAULT 7,
+  updated_at TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_flow_project ON flow_definition(project_id);
 CREATE INDEX IF NOT EXISTS idx_exec_flow ON execution(flow_id);
 CREATE INDEX IF NOT EXISTS idx_exec_time ON execution(start_time);

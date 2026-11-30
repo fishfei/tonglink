@@ -1191,6 +1191,91 @@ class IntegrationTest {
         }
     }
 
+    /** 执行日志保留：默认 7 天，定时/手动清理删除过期执行及全部关联数据，保留期内的不受影响。 */
+    @Test
+    void 执行日志按保留天数清理且级联删除关联表() throws Exception {
+        String token = login();
+        String suffix = System.nanoTime() + "";
+
+        // 默认保留天数应为 7
+        MvcResult overview = mvc.perform(get("/api/v1/retention")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.days").value(7))
+                .andReturn();
+        assertThat(read(overview).path("data").path("pending").path("executions").asLong()).isGreaterThanOrEqualTo(0);
+
+        String oldId = "EXEC-OLD-" + suffix;
+        String newId = "EXEC-NEW-" + suffix;
+        String oldTime = LocalDateTime.now().minusDays(10).withNano(0).toString();
+        String newTime = LocalDateTime.now().withNano(0).toString();
+        jdbc.update("INSERT INTO execution(id,flow_id,status,start_time,records) VALUES(?,?,?,?,?)",
+                oldId, "FLOW-RET", "SUCCESS", oldTime, 1L);
+        jdbc.update("INSERT INTO execution(id,flow_id,status,start_time,records) VALUES(?,?,?,?,?)",
+                newId, "FLOW-RET", "SUCCESS", newTime, 1L);
+        // 关联数据：节点、日志、图快照、输入、采集指标（两张执行各一份）
+        jdbc.update("INSERT INTO execution_node(id,execution_id,node_id,node_title,node_type,status)"
+                + " VALUES(?,?,?,?,?,?)", "EN-OLD-" + suffix, oldId, "n1", "旧节点", "source", "SUCCESS");
+        jdbc.update("INSERT INTO execution_node(id,execution_id,node_id,node_title,node_type,status)"
+                + " VALUES(?,?,?,?,?,?)", "EN-NEW-" + suffix, newId, "n1", "新节点", "source", "SUCCESS");
+        jdbc.update("INSERT INTO execution_log(id,execution_id,node_id,seq,level,message,ts)"
+                + " VALUES(?,?,?,?,?,?,?)", "EL-OLD-" + suffix, oldId, "n1", 1L, "INFO", "旧日志", oldTime);
+        jdbc.update("INSERT INTO execution_log(id,execution_id,node_id,seq,level,message,ts)"
+                + " VALUES(?,?,?,?,?,?,?)", "EL-NEW-" + suffix, newId, "n1", 1L, "INFO", "新日志", newTime);
+        jdbc.update("INSERT INTO execution_graph(execution_id,graph_json) VALUES(?,?)", oldId, "{}");
+        jdbc.update("INSERT INTO execution_graph(execution_id,graph_json) VALUES(?,?)", newId, "{}");
+        jdbc.update("INSERT INTO execution_input(execution_id,payload_json) VALUES(?,?)", oldId, "{}");
+        jdbc.update("INSERT INTO execution_input(execution_id,payload_json) VALUES(?,?)", newId, "{}");
+        jdbc.update("INSERT INTO metric_point(id,ts,flow_id,node_id,tags,values_json) VALUES(?,?,?,?,?,?)",
+                "MP-OLD-" + suffix, oldTime, "FLOW-RET", "n1", "{}", "{\"v\":1}");
+        jdbc.update("INSERT INTO metric_point(id,ts,flow_id,node_id,tags,values_json) VALUES(?,?,?,?,?,?)",
+                "MP-NEW-" + suffix, newTime, "FLOW-RET", "n1", "{}", "{\"v\":2}");
+
+        // 手动清理
+        MvcResult clean = mvc.perform(post("/api/v1/retention/clean")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andReturn();
+        JsonNode data = read(clean).path("data");
+        assertThat(data.path("days").asInt()).isEqualTo(7);
+        assertThat(data.path("executions").asInt()).isGreaterThanOrEqualTo(1);
+        assertThat(data.path("deleted").path("nodes").asInt()).isGreaterThanOrEqualTo(1);
+        assertThat(data.path("deleted").path("logs").asInt()).isGreaterThanOrEqualTo(1);
+
+        // 过期执行及其关联数据被删除，保留期内的仍在
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution WHERE id=?", Integer.class, oldId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution_node WHERE execution_id=?", Integer.class, oldId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution_log WHERE execution_id=?", Integer.class, oldId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution_graph WHERE execution_id=?", Integer.class, oldId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution_input WHERE execution_id=?", Integer.class, oldId)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM metric_point WHERE id=?", Integer.class, "MP-OLD-" + suffix)).isZero();
+
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution WHERE id=?", Integer.class, newId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution_node WHERE execution_id=?", Integer.class, newId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM execution_log WHERE execution_id=?", Integer.class, newId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(1) FROM metric_point WHERE id=?", Integer.class, "MP-NEW-" + suffix)).isEqualTo(1);
+
+        // 修改保留天数立即生效
+        mvc.perform(put("/api/v1/retention")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"days\":30}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.days").value(30));
+        // 越界值被夹紧到合法范围
+        mvc.perform(put("/api/v1/retention")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"days\":99999}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.days").value(3650));
+        // 恢复默认，避免影响其他用例
+        mvc.perform(put("/api/v1/retention")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"days\":7}"));
+    }
+
     /** 系统只保留 admin：历史演示角色不能登录，用户表里也不应存在。 */
     @Test
     void 仅保留管理员账号() throws Exception {
