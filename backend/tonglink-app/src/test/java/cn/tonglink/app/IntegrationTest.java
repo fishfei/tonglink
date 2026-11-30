@@ -732,6 +732,83 @@ class IntegrationTest {
         assertThat(normalInput).contains("10").doesNotContain("90");
     }
 
+    /** 循环分批节点：按 batchSize 切批、回边驱动多轮、done 分支汇总全部数据。 */
+    @Test
+    void 循环分批节点逐批处理并汇总() throws Exception {
+        String token = login();
+        // 7 条数据，batchSize=3 → 循环体执行 3 轮（3/3/1），done 汇总 7 条。
+        // n4(循环体) 有一条连线接回 n3(loop) 构成回边，发布校验必须放行它。
+        String graph = """
+                {
+                  "schemaVersion": 1, "settings": {},
+                  "nodes": [
+                    {"id":"n1","type":"trigger","subtype":"manual","nodeVersion":"1","title":"触发","position":{"x":0,"y":0},"config":{}},
+                    {"id":"n2","type":"code","subtype":"nodejs","nodeVersion":"1","title":"数据","position":{"x":200,"y":0},
+                     "config":{"code":"return [1,2,3,4,5,6,7].map(i=>({n:i}));"}},
+                    {"id":"n3","type":"logic","subtype":"loop","nodeVersion":"1","title":"循环","position":{"x":400,"y":0},
+                     "config":{"batchSize":3}},
+                    {"id":"n4","type":"code","subtype":"nodejs","nodeVersion":"1","title":"循环体","position":{"x":600,"y":0},
+                     "config":{"code":"return $input.map(x=>({n:x.n, doubled:x.n*2}));"}},
+                    {"id":"n5","type":"code","subtype":"nodejs","nodeVersion":"1","title":"收尾","position":{"x":800,"y":0},
+                     "config":{"code":"return $input;"}}
+                  ],
+                  "connections": [
+                    {"id":"e1","source":"n1","target":"n2","sourceHandle":"out","targetHandle":"in"},
+                    {"id":"e2","source":"n2","target":"n3","sourceHandle":"out","targetHandle":"in"},
+                    {"id":"e3","source":"n3","target":"n4","sourceHandle":"loop","targetHandle":"in"},
+                    {"id":"e4","source":"n4","target":"n3","sourceHandle":"out","targetHandle":"in"},
+                    {"id":"e5","source":"n3","target":"n5","sourceHandle":"done","targetHandle":"in"}
+                  ]
+                }
+                """;
+        MvcResult created = mvc.perform(post("/api/v1/flows")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "name", "循环分批测试", "projectId", "P-001", "graph", json.readTree(graph)))))
+                .andExpect(status().isOk()).andReturn();
+        String flowId = read(created).path("data").path("id").asText();
+        // 发布必须成功：loop 回边不能被判成环
+        mvc.perform(post("/api/v1/flows/" + flowId + "/publish")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isOk());
+
+        MvcResult run = mvc.perform(post("/api/v1/flows/" + flowId + "/run")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isOk()).andReturn();
+        String executionId = read(run).path("data").path("id").asText();
+
+        String status = "";
+        for (int i = 0; i < 60; i++) {
+            MvcResult detail = mvc.perform(get("/api/v1/executions/" + executionId)
+                    .header("Authorization", "Bearer " + token)).andReturn();
+            status = read(detail).path("data").path("status").asText();
+            if ("SUCCESS".equals(status) || "FAILED".equals(status)) break;
+            Thread.sleep(100);
+        }
+        assertThat(status).isEqualTo("SUCCESS");
+
+        MvcResult nodes = mvc.perform(get("/api/v1/executions/" + executionId + "/nodes")
+                .header("Authorization", "Bearer " + token)).andReturn();
+        JsonNode timeline = read(nodes).path("data");
+        // 循环体 n4 应执行 3 轮（3+3+1）
+        long loopBodyRuns = 0;
+        for (JsonNode row : timeline) {
+            if ("n4".equals(row.path("nodeId").asText())) loopBodyRuns++;
+        }
+        assertThat(loopBodyRuns).isEqualTo(3);
+        // 收尾节点 n5 拿到 done 汇总的 7 条数据
+        JsonNode tail = null;
+        for (JsonNode row : timeline) {
+            if ("n5".equals(row.path("nodeId").asText())) tail = row;
+        }
+        assertThat(tail).isNotNull();
+        String tailInput = tail.path("inputJson").asText();
+        assertThat(tailInput).contains("\"n\":1").contains("\"n\":7");
+    }
+
     /** 延时节点必须异步暂停、到期恢复，并把输入原样放行给下游。 */
     @Test
     void 延时节点暂停恢复并透传输入() throws Exception {

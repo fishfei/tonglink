@@ -143,6 +143,13 @@
           "title": "延时等待",
           "icon": "hourglass",
           "color": "orange"
+        },
+        {
+          "type": "logic",
+          "subtype": "loop",
+          "title": "循环分批",
+          "icon": "loop",
+          "color": "orange"
         }
       ]
     },
@@ -725,6 +732,28 @@
           "type": "text",
           "placeholder": "30000ms",
           "default": "30000ms"
+        },
+        {
+          "key": "paged",
+          "label": "分页读取",
+          "type": "boolean",
+          "default": false,
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "showWhen": {
+            "key": "operation",
+            "in": [
+              "select",
+              "execute"
+            ]
+          }
+        },
+        {
+          "key": "batchSize",
+          "label": "写入批次大小",
+          "type": "number",
+          "placeholder": "1000",
+          "default": "1000",
+          "hint": "批量写入时每条 SQL 的最大行数，限制 1~5000；超出会自动分多条执行。"
         }
       ]
     },
@@ -860,6 +889,28 @@
           "type": "text",
           "placeholder": "30000ms",
           "default": "30000ms"
+        },
+        {
+          "key": "paged",
+          "label": "分页读取",
+          "type": "boolean",
+          "default": false,
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "showWhen": {
+            "key": "operation",
+            "in": [
+              "select",
+              "execute"
+            ]
+          }
+        },
+        {
+          "key": "batchSize",
+          "label": "写入批次大小",
+          "type": "number",
+          "placeholder": "1000",
+          "default": "1000",
+          "hint": "批量写入时每条 SQL 的最大行数，限制 1~5000；超出会自动分多条执行。"
         }
       ]
     },
@@ -995,6 +1046,28 @@
           "type": "text",
           "placeholder": "30000ms",
           "default": "30000ms"
+        },
+        {
+          "key": "paged",
+          "label": "分页读取",
+          "type": "boolean",
+          "default": false,
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "showWhen": {
+            "key": "operation",
+            "in": [
+              "select",
+              "execute"
+            ]
+          }
+        },
+        {
+          "key": "batchSize",
+          "label": "写入批次大小",
+          "type": "number",
+          "placeholder": "1000",
+          "default": "1000",
+          "hint": "批量写入时每条 SQL 的最大行数，限制 1~5000；超出会自动分多条执行。"
         }
       ]
     },
@@ -1130,6 +1203,28 @@
           "type": "text",
           "placeholder": "30000ms",
           "default": "30000ms"
+        },
+        {
+          "key": "paged",
+          "label": "分页读取",
+          "type": "boolean",
+          "default": false,
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "showWhen": {
+            "key": "operation",
+            "in": [
+              "select",
+              "execute"
+            ]
+          }
+        },
+        {
+          "key": "batchSize",
+          "label": "写入批次大小",
+          "type": "number",
+          "placeholder": "1000",
+          "default": "1000",
+          "hint": "批量写入时每条 SQL 的最大行数，限制 1~5000；超出会自动分多条执行。"
         }
       ]
     },
@@ -1225,6 +1320,28 @@
           "type": "text",
           "placeholder": "30000ms",
           "default": "30000ms"
+        },
+        {
+          "key": "paged",
+          "label": "分页读取",
+          "type": "boolean",
+          "default": false,
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "showWhen": {
+            "key": "operation",
+            "in": [
+              "select",
+              "execute"
+            ]
+          }
+        },
+        {
+          "key": "batchSize",
+          "label": "写入批次大小",
+          "type": "number",
+          "placeholder": "1000",
+          "default": "1000",
+          "hint": "批量写入时每条 SQL 的最大行数，限制 1~5000；超出会自动分多条执行。"
         }
       ]
     },
@@ -1486,6 +1603,42 @@
           "label": "说明",
           "type": "text",
           "placeholder": "等待 PLC 数据就绪"
+        }
+      ]
+    },
+    "logic:loop": {
+      "title": "循环分批",
+      "note": "把上游数据按 batchSize 切批，逐批送给 loop 分支的循环体，处理后的数据从 done 分支汇总流出。循环体最后要有一条连线接回本节点以驱动下一批。也可切换为分页读取模式，让循环体内的数据库节点每轮只查一批。",
+      "fields": [
+        {
+          "key": "mode",
+          "label": "分批方式",
+          "type": "select",
+          "options": [
+            "split",
+            "paged"
+          ],
+          "default": "split",
+          "labels": {
+            "split": "切分上游数据（先全量读入再分批）",
+            "paged": "分页读取（循环体内逐批查询数据库）"
+          },
+          "hint": "分页读取时循环体内需放一个开启「分页读取」的数据库查询节点。"
+        },
+        {
+          "key": "batchSize",
+          "label": "每批条数",
+          "type": "number",
+          "placeholder": "500",
+          "default": "500",
+          "required": true,
+          "hint": "每批送给下游的最大条数，限制 1~5000。5万条数据建议 500~1000。"
+        },
+        {
+          "key": "desc",
+          "label": "说明",
+          "type": "text",
+          "placeholder": "循环分批处理上游数据"
         }
       ]
     },

@@ -57,6 +57,7 @@ const P: Record<string, string[]> = {
   upload: ['<path d="M12 16V4M7 9l5-5 5 5"/>', '<path d="M4 20h16"/>'],
   stop: ['<rect x="6" y="6" width="12" height="12" rx="2"/>'],
   branch: ['<circle cx="6" cy="5" r="2"/>', '<circle cx="18" cy="7" r="2"/>', '<circle cx="18" cy="17" r="2"/>', '<path d="M6 7v6a4 4 0 0 0 4 4h6M8 7h6a4 4 0 0 1 4 4v4"/>'],
+  loop: ['<path d="M20 11a8 8 0 0 0-14.2-4.9L3.5 8.5"/>', '<path d="M3.5 4v4.5H8"/>', '<path d="M4 13a8 8 0 0 0 14.2 4.9l2.3-2.4"/>', '<path d="M20.5 20v-4.5H16"/>'],
   webhook: ['<path d="M9 7a3 3 0 1 1 4.5 2.6L16 17"/>', '<circle cx="6.5" cy="17" r="3"/>', '<circle cx="17.5" cy="17" r="3"/>'],
   gauge: ['<path d="M4 18a9 9 0 1 1 16 0"/>', '<path d="m12 14 4-5"/>', '<circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none"/>'],
   table: ['<rect x="3" y="4" width="18" height="16" rx="2"/>', '<path d="M3 9h18M3 14.5h18M9 9v11M15 9v11"/>'],

@@ -190,12 +190,49 @@ public class FlowService {
                 errors.add("连线端点不存在：" + e.id());
                 continue;
             }
+            if (isLoopBackEdge(e, nodes, graph.connections())) {
+                continue;
+            }
             adjacency.computeIfAbsent(e.source(), k -> new ArrayList<>()).add(e.target());
         }
         if (hasCycle(nodes.keySet(), adjacency)) {
             errors.add("流程中存在环路，无法执行");
         }
         return errors;
+    }
+
+    /**
+     * 判断一条连线是否是「Loop 循环回边」：连向 loop 节点、且不是从 loop 节点自身发出的边。
+     *
+     * <p>循环节点（logic:loop）需要「loop 出口 → 循环体 → 回到 loop」的回边来逐批迭代。
+     * 这类回边在图校验与拓扑排序时必须忽略，否则会被判定成环。判断依据是目标节点为 loop
+     * 节点且源节点不是该 loop 节点本身——loop 节点自身的 loop 分支出边仍参与正常的图构建。</p>
+     */
+    public boolean isLoopBackEdge(GraphEdge edge, Map<String, GraphNode> nodes,
+                                  List<GraphEdge> allEdges) {
+        GraphNode target = nodes.get(edge.target());
+        if (target == null || !"logic".equals(target.type()) || !"loop".equals(target.subtype())) {
+            return false;
+        }
+        // loop 节点自己发出的边（loop / done 出口）不是回边
+        if (edge.source().equals(edge.target())) {
+            return false;
+        }
+        // 真正的回边来自「循环体」：源节点必须能从 loop 节点沿出边正向到达。
+        // 这样只连向 loop 的普通入边（上游供数）不会被误判成回边。
+        Set<String> reachable = new HashSet<>();
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+        queue.add(edge.target());
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            for (GraphEdge e : allEdges) {
+                if (e.source().equals(cur) && !e.target().equals(edge.target())
+                        && reachable.add(e.target())) {
+                    queue.add(e.target());
+                }
+            }
+        }
+        return reachable.contains(edge.source());
     }
 
     /**
@@ -224,6 +261,10 @@ public class FlowService {
         Map<String, Integer> indegree = new HashMap<>();
         nodes.keySet().forEach(id -> indegree.put(id, 0));
         for (GraphEdge e : graph.connections()) {
+            // loop 节点的循环回边不参与排序，否则会产生环导致拓扑排序遗漏节点
+            if (isLoopBackEdge(e, nodes, graph.connections())) {
+                continue;
+            }
             adjacency.computeIfAbsent(e.source(), k -> new ArrayList<>()).add(e.target());
             indegree.merge(e.target(), 1, Integer::sum);
         }

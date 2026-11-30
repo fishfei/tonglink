@@ -64,6 +64,13 @@ defineProps<{ name: string }>()
       <circle cx="12" cy="18.5" r="2" />
       <path d="M6 7.5v4a4 4 0 0 0 4 4h4M18 7.5v4a4 4 0 0 1-4 4" />
     </template>
+    <!-- 循环分批：闭合循环箭头（与条件分支图标明显区分） -->
+    <template v-else-if="name === 'loop'">
+      <path d="M20 11a8 8 0 0 0-14.2-4.9L3.5 8.5" />
+      <path d="M3.5 4v4.5H8" />
+      <path d="M4 13a8 8 0 0 0 14.2 4.9l2.3-2.4" />
+      <path d="M20.5 20v-4.5H16" />
+    </template>
     <!-- 过滤 -->
     <template v-else-if="name === 'filter'">
       <path d="M3.5 5h17l-6.8 7.8v5.7l-3.4 1.8v-7.5L3.5 5Z" />

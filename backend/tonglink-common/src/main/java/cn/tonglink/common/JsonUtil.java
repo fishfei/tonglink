@@ -8,6 +8,11 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -18,8 +23,15 @@ import java.util.Map;
  */
 public final class JsonUtil {
 
-    /** 全局共享实例：忽略未知字段，便于前后端字段增删时保持兼容。 */
+    /**
+     * 全局共享实例：忽略未知字段，便于前后端字段增删时保持兼容。
+     *
+     * <p>注册 JavaTimeModule：数据库节点可能把 DATE/DATETIME/TIMESTAMP 读成
+     * LocalDate/LocalDateTime/LocalTime，执行输入输出落库时若不注册该模块会直接序列化失败。</p>
+     */
     private static final ObjectMapper MAPPER = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false)
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
     private JsonUtil() {
@@ -38,6 +50,52 @@ public final class JsonUtil {
         } catch (Exception e) {
             throw new ApiException("JSON 序列化失败：" + e.getMessage());
         }
+    }
+
+    /**
+     * 序列化节点输入输出时保留预览片段，避免几万行数据整块塞进执行记录。
+     *
+     * <p>节点输出是行列表，全量落库会让单次执行产生十几 MB 的 input_json/output_json，
+     * 日志页一次性拉取并格式化时浏览器会直接卡死。这里只保留前 {@code maxRows} 行、
+     * 最多 {@code maxChars} 个字符，并在结果里标明总行数与截断状态；完整数据仍然保留在
+     * 执行引擎的内存里供下游节点正常使用，截断只影响「留在日志里给人类看」的那一份。</p>
+     *
+     * @param value    原始节点输入/输出，通常是 {@code List<Map<String,Object>>}
+     * @param maxRows  最多保留行数
+     * @param maxChars 预览文本字符上限
+     * @return JSON 文本；未超限时与原 {@link #stringify(Object)} 完全一致
+     */
+    public static String stringifyPreview(Object value, int maxRows, int maxChars) {
+        if (!(value instanceof List<?> rows)) {
+            return stringify(value);
+        }
+        if (rows.size() <= maxRows) {
+            String full = stringify(rows);
+            return full.length() <= maxChars ? full : previewOf(rows, rows.size(), maxRows, maxChars);
+        }
+        return previewOf(rows, rows.size(), maxRows, maxChars);
+    }
+
+    /** 组装截断后的预览对象：行数与字符数同时受限。 */
+    private static String previewOf(List<?> rows, int totalRows, int maxRows, int maxChars) {
+        List<Object> preview = new ArrayList<>();
+        int used = 0;
+        for (Object row : rows) {
+            if (preview.size() >= maxRows) {
+                break;
+            }
+            String one = stringify(row);
+            if (!preview.isEmpty() && used + one.length() > maxChars) {
+                break;
+            }
+            preview.add(row);
+            used += one.length() + 1;
+        }
+        Map<String, Object> wrapper = new LinkedHashMap<>();
+        wrapper.put("truncated", true);
+        wrapper.put("totalRows", totalRows);
+        wrapper.put("preview", preview);
+        return stringify(wrapper);
     }
 
     /**

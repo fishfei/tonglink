@@ -29,6 +29,14 @@ const list = ref<any[]>([])
 const selected = ref<any>(null)
 const nodes = ref<any[]>([])
 const lines = ref<any[]>([])
+// 大批量执行的节点与日志都分页加载，避免一次性把几万行 I/O 塞进浏览器
+const nodePage = ref(1)
+const nodeTotalPages = ref(1)
+const nodeTotal = ref(0)
+const logPage = ref(1)
+const logTotalPages = ref(1)
+const logTotal = ref(0)
+const ioLoading = ref<Set<string>>(new Set())
 const diagramNodes = ref<any[]>([])
 const diagramEdges = ref<any[]>([])
 const loading = ref(false)
@@ -57,13 +65,25 @@ function statusTag(s: string) {
   return s === 'SUCCESS' ? 'success' : (s === 'FAILED' ? 'danger' : (s === 'RUNNING' ? 'warning' : 'info'))
 }
 
-function prettyJson(raw: any) {
+/**
+ * 渲染节点 I/O：无论后端是否截断，前端再兜一层字符上限。
+ * 后端超长时返回 { truncated, totalRows, preview }，这里给出明确提示。
+ */
+function prettyJson(raw: any, limit = 20000) {
   if (!raw) return '—'
+  let obj: any
   try {
-    return JSON.stringify(JSON.parse(raw), null, 2)
+    obj = typeof raw === 'string' ? JSON.parse(raw) : raw
   } catch {
-    return String(raw)
+    return String(raw).slice(0, limit)
   }
+  if (obj && obj.truncated === true && Array.isArray(obj.preview)) {
+    const head = `共 ${obj.totalRows} 条，仅显示前 ${obj.preview.length} 条：\n`
+    const body = JSON.stringify(obj.preview, null, 2)
+    return head + (body.length > limit ? body.slice(0, limit) + '\n…（已截断）' : body)
+  }
+  const text = JSON.stringify(obj, null, 2) ?? String(obj)
+  return text.length > limit ? text.slice(0, limit) + '\n…（已截断）' : text
 }
 
 function toVueNode(n: any) {
@@ -185,6 +205,13 @@ function clearSelection() {
   selected.value = null
   nodes.value = []
   lines.value = []
+  nodePage.value = 1
+  nodeTotal.value = 0
+  nodeTotalPages.value = 1
+  logPage.value = 1
+  logTotal.value = 0
+  logTotalPages.value = 1
+  ioLoading.value = new Set()
   diagramNodes.value = []
   diagramEdges.value = []
   selectedFlowName.value = ''
@@ -196,15 +223,58 @@ function reloadFromFirst() {
   return load()
 }
 
+async function loadNodePage(page: number) {
+  if (!selected.value) return
+  const res: any = await api.executionNodePage(selected.value.id, page, 20)
+  nodes.value = page === 1 ? (res.items || []) : [...nodes.value, ...(res.items || [])]
+  nodePage.value = res.page || page
+  nodeTotal.value = res.total || 0
+  nodeTotalPages.value = res.totalPages || 1
+}
+
+async function loadLogPage(page: number) {
+  if (!selected.value) return
+  const res: any = await api.executionLogPage(selected.value.id, page, 100)
+  lines.value = page === 1 ? (res.items || []) : [...lines.value, ...(res.items || [])]
+  logPage.value = res.page || page
+  logTotal.value = res.total || 0
+  logTotalPages.value = res.totalPages || 1
+}
+
+/** 点开节点时才取 I/O：列表接口只给元信息，这是日志页不卡死的关键。 */
+async function loadNodeIo(node: any) {
+  if (!selected.value || node.ioData || ioLoading.value.has(node.id)) return
+  ioLoading.value.add(node.id)
+  try {
+    const io: any = await api.executionNodeIo(selected.value.id, node.id)
+    node.inputJson = io.inputJson
+    node.outputJson = io.outputJson
+    node.ioData = true
+  } finally {
+    const next = new Set(ioLoading.value)
+    next.delete(node.id)
+    ioLoading.value = next
+  }
+}
+
 async function select(row: any) {
   selected.value = row
   diagnosis.value = null
-  const [nodeRows, logRows]: any[] = await Promise.all([
-    api.executionNodes(row.id), api.executionLogs(row.id)
+  nodes.value = []
+  lines.value = []
+  nodePage.value = 1
+  logPage.value = 1
+  ioLoading.value = new Set()
+  const [nodeResult, logResult]: any[] = await Promise.all([
+    api.executionNodePage(row.id, 1, 20), api.executionLogPage(row.id, 1, 100)
   ])
-  nodes.value = nodeRows
-  lines.value = logRows
-  const statuses = runStatusMap(nodeRows)
+  nodes.value = nodeResult.items || []
+  nodeTotal.value = nodeResult.total || 0
+  nodeTotalPages.value = nodeResult.totalPages || 1
+  lines.value = logResult.items || []
+  logTotal.value = logResult.total || 0
+  logTotalPages.value = logResult.totalPages || 1
+  const statuses = runStatusMap(nodes.value)
   try {
     const flow: any = await api.flow(row.flowId)
     selectedFlowName.value = flow?.name || row.flowId
@@ -338,26 +408,34 @@ defineExpose({ refresh: load })
             <div v-else class="muted" style="padding:20px">该执行没有可展示的流程图</div>
           </div>
           <div class="pane-title">节点输入输出</div>
+          <div class="muted io-page-hint">共 {{ nodeTotal }} 条节点记录 · 已加载 {{ nodes.length }} 条（I/O 点开才读取）</div>
           <div class="log-node-list">
             <div v-for="n in nodes" :key="n.id" class="io-node">
               <div class="io-node-head">
                 <strong>{{ n.nodeTitle || n.nodeId }}</strong>
                 <el-tag size="small" :type="statusTag(n.status)">{{ n.status }}</el-tag>
                 <span class="muted">{{ n.durationMs }} ms</span>
+                <button v-if="!n.ioData" type="button" class="io-load-btn" :disabled="ioLoading.has(n.id)"
+                        @click="loadNodeIo(n)">{{ ioLoading.has(n.id) ? '读取中…' : '查看输入输出' }}</button>
               </div>
-              <div class="io-pair">
+              <div v-if="n.ioData" class="io-pair">
                 <details><summary>输入 INPUT</summary><pre>{{ prettyJson(n.inputJson) }}</pre></details>
                 <details><summary>输出 OUTPUT</summary><pre>{{ prettyJson(n.outputJson) }}</pre></details>
               </div>
               <div v-if="n.errorMessage" class="io-error">{{ n.errorMessage }}</div>
             </div>
           </div>
+          <button v-if="nodePage < nodeTotalPages" type="button" class="io-load-btn more-btn"
+                  @click="loadNodePage(nodePage + 1)">加载更多节点（{{ nodes.length }}/{{ nodeTotal }}）</button>
           <div class="pane-title">运行日志</div>
+          <div class="muted io-page-hint">共 {{ logTotal }} 条日志 · 已加载 {{ lines.length }} 条</div>
           <div class="inline-log-console">
             <div v-for="line in lines" :key="line.id" :class="{ 'log-error': line.level === 'ERROR' }">
               [{{ line.ts }}] [{{ line.level }}] {{ line.message }}
             </div>
           </div>
+          <button v-if="logPage < logTotalPages" type="button" class="io-load-btn more-btn"
+                  @click="loadLogPage(logPage + 1)">加载更多日志（{{ lines.length }}/{{ logTotal }}）</button>
         </template>
         <el-empty v-else description="请选择一条执行记录" :image-size="60" />
       </div>

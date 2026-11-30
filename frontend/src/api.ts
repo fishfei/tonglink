@@ -106,7 +106,13 @@ export const api = {
   executionPage: (params: any) => request.get('/executions/page', { params }),
   execution: (id: string) => request.get(`/executions/${id}`),
   executionNodes: (id: string) => request.get(`/executions/${id}/nodes`),
+  executionNodePage: (id: string, page = 1, size = 20) =>
+    request.get(`/executions/${id}/nodes/page`, { params: { page, size } }),
+  executionNodeIo: (id: string, recordId: string) =>
+    request.get(`/executions/${id}/nodes/${recordId}/io`),
   executionLogs: (id: string) => request.get(`/executions/${id}/logs`),
+  executionLogPage: (id: string, page = 1, size = 100) =>
+    request.get(`/executions/${id}/logs/page`, { params: { page, size } }),
 
   dashboardSummary: () => request.get('/dashboard/summary'),
   dashboardTrend: (range: string) => request.get('/dashboard/trend', { params: { range } }),

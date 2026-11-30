@@ -30,9 +30,11 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -84,11 +86,19 @@ public class ExecutionService {
      */
     private final long runningStaleMs;
 
+    /** 节点输入输出落库时保留的预览行数，防止大批量数据把执行记录撑爆。 */
+    private final int ioPreviewRows;
+
+    /** 节点输入输出预览的字符上限。 */
+    private final int ioPreviewChars;
+
     public ExecutionService(ExecutionRepository executions, FlowRepository flowsRepo,
                             MetaRepository meta, FlowService flowService,
                             NodeExecutorRegistry executorRegistry, ExecutionQueue queue,
                             ExecutionEventBus bus,
-                            @Value("${tonglink.execution.running-stale-ms:1800000}") long runningStaleMs) {
+                            @Value("${tonglink.execution.running-stale-ms:1800000}") long runningStaleMs,
+                            @Value("${tonglink.execution.io-preview-rows:20}") int ioPreviewRows,
+                            @Value("${tonglink.execution.io-preview-chars:200000}") int ioPreviewChars) {
         this.executions = executions;
         this.flowsRepo = flowsRepo;
         this.meta = meta;
@@ -97,6 +107,8 @@ public class ExecutionService {
         this.queue = queue;
         this.bus = bus;
         this.runningStaleMs = Math.max(60_000L, runningStaleMs);
+        this.ioPreviewRows = Math.max(1, ioPreviewRows);
+        this.ioPreviewChars = Math.max(1000, ioPreviewChars);
     }
 
     /** 应用启动后注册消费者，开始处理队列中的任务。 */
@@ -240,7 +252,7 @@ public class ExecutionService {
                 executions.completeNode(executionId, wait.nodeId(),
                         System.currentTimeMillis() - LocalDateTime.parse(wait.createdAt())
                                 .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli(),
-                        JsonUtil.stringify(passed));
+                        previewJson(passed));
                 writeLog(executionId, wait.nodeId(), "INFO",
                         "延时结束，原样放行 " + passed.size() + " 条数据给下游节点");
                 bus.publish(executionId, "node-success",
@@ -292,95 +304,121 @@ public class ExecutionService {
 
             List<Map<String, Object>> triggerInput = wait == null ? executions.input(executionId) : List.of();
 
-            for (int i = fromIndex; i < ordered.size(); i++) {
+            int i = fromIndex;
+            long[] recordsRef = { records };
+            while (i < ordered.size()) {
                 GraphNode node = ordered.get(i);
-                long start = System.currentTimeMillis();
-                List<Map<String, Object>> input = collectInput(node, incoming, outputs, handles, branches);
-                String title = node.title() == null ? node.type() : node.title();
-
-                writeLog(executionId, node.id(), "INFO", "节点开始：" + title);
-                bus.publish(executionId, "node-start", Map.of("nodeId", node.id(), "title", title));
-
-                try {
-                    List<Map<String, Object>> output;
-                    String handle = null;
-                    List<String> logs = List.of();
-                    Map<String, List<Map<String, Object>>> nodeBranches = null;
-
-                    if ("trigger".equals(node.type()) && !triggerInput.isEmpty()) {
-                        // 外部触发器携带的消息就是触发器节点的输出
-                        output = triggerInput;
+                if ("logic".equals(node.type()) && "loop".equals(node.subtype())) {
+                    // Loop 节点：识别循环体（有回边连回本节点的那些节点），逐批驱动。
+                    int bodyEnd = findLoopBodyEnd(node.id(), ordered, graph.connections(), i);
+                    Map<String, Object> loopConfig = node.config() == null ? Map.of() : node.config();
+                    int batchSize = cn.tonglink.connector.LoopExecutor.batchSize(loopConfig);
+                    boolean paged = "paged".equals(String.valueOf(loopConfig.getOrDefault("mode", "split")));
+                    Map<String, List<Map<String, Object>>> loopBranches = new LinkedHashMap<>();
+                    List<Map<String, Object>> doneOutput = new ArrayList<>();
+                    GraphNode pagedSource = null;
+                    int totalBatches = 0;
+                    int offset = 0;
+                    int batchIndex = 0;
+                    List<Map<String, Object>> all = paged ? List.of()
+                            : collectInput(node, incoming, outputs, handles, branches);
+                    if (!paged) {
+                        totalBatches = (all.size() + batchSize - 1) / batchSize;
                     } else {
-                        NodeExecutor executor = executorRegistry.get(node);
-                        NodeExecutor.ExecResult result = executor.execute(
-                                new NodeExecutor.ExecContext(executionId, flow.id(), node, vars),
-                                node.config() == null ? Map.of() : node.config(),
-                                input);
-                        output = result.output() == null ? List.of() : result.output();
-                        handle = result.handle();
-                        logs = result.logs() == null ? List.of() : result.logs();
-                        nodeBranches = result.branches();
+                        // 分页读取模式：循环体里必须有数据库查询节点，每轮把 pageSize/pageOffset
+                        // 作为它的输入，由 SQL 的 LIMIT/OFFSET 只查一批，而不是先全量读入内存。
+                        boolean found = false;
+                        for (int j = i + 1; j <= bodyEnd && j < ordered.size(); j++) {
+                            GraphNode candidate = ordered.get(j);
+                            if ("source".equals(candidate.type())) {
+                                pagedSource = candidate;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            throw new IllegalStateException("分页读取模式需要在循环体内放置数据库查询节点");
+                        }
                     }
-
-                    outputs.put(node.id(), output);
-                    if (handle != null) {
-                        handles.put(node.id(), handle);
+                    while (paged ? true : offset < all.size()) {
+                        if (batchIndex >= MAX_LOOP_ROUNDS) {
+                            throw new IllegalStateException("循环次数超过 " + MAX_LOOP_ROUNDS
+                                    + " 次上限，请增大每批条数或检查回边配置");
+                        }
+                        List<Map<String, Object>> batch;
+                        if (paged) {
+                            Map<String, Object> cursor = new LinkedHashMap<>();
+                            cursor.put("pageSize", batchSize);
+                            cursor.put("pageOffset", offset);
+                            cursor.put("__loopBatch", batchIndex);
+                            cursor.put("__loopTotal", -1);
+                            batch = List.of(cursor);
+                        } else {
+                            int end = Math.min(offset + batchSize, all.size());
+                            batch = cn.tonglink.connector.LoopExecutor.decorate(
+                                    cn.tonglink.connector.LoopExecutor.take(all, batchSize, offset, end),
+                                    batchIndex, totalBatches);
+                        }
+                        loopBranches.put("loop", batch);
+                        loopBranches.put("done", List.of());
+                        branches.put(node.id(), loopBranches);
+                        outputs.put(node.id(), batch);
+                        writeLog(executionId, node.id(), "INFO", paged
+                                ? "分页读取：第 " + (batchIndex + 1) + " 批，offset=" + offset
+                                        + "，pageSize=" + batchSize
+                                : "循环节点：第 " + (batchIndex + 1) + "/" + totalBatches + " 批，"
+                                        + batch.size() + " 条");
+                        bus.publish(executionId, "node-success",
+                                Map.of("nodeId", node.id(), "count", batch.size()));
+                        // 执行循环体（拓扑序中位于 loop 与回边末端之间的节点）
+                        for (int j = i + 1; j <= bodyEnd && j < ordered.size(); j++) {
+                            GraphNode bodyNode = ordered.get(j);
+                            NodeResult r = runNode(executionId, flow, execution, bodyNode, j,
+                                    incoming, outputs, handles, branches, triggerInput,
+                                    recordsRef, graphSource, vars);
+                            if (r.paused()) {
+                                return;
+                            }
+                            // 只汇总真正属于循环体末端（不再被循环体内部消费）的输出
+                            if (isLoopBodyTail(bodyNode, i, bodyEnd, ordered, graph.connections())) {
+                                doneOutput.addAll(r.output());
+                            }
+                        }
+                        if (paged) {
+                            List<Map<String, Object>> fetched = outputs.get(pagedSource.id());
+                            int fetchedCount = fetched == null ? 0 : fetched.size();
+                            if (fetchedCount == 0) {
+                                break;
+                            }
+                            offset += fetchedCount;
+                            batchIndex++;
+                            totalBatches = batchIndex;
+                            if (fetchedCount < batchSize) {
+                                break;
+                            }
+                        } else {
+                            offset = Math.min(offset + batchSize, all.size());
+                            batchIndex++;
+                        }
                     }
-                    if (nodeBranches != null) {
-                        branches.put(node.id(), nodeBranches);
-                    }
-                    long duration = System.currentTimeMillis() - start;
-
-                    executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
-                            title, node.type(), node.nodeVersion(), "SUCCESS", duration,
-                            JsonUtil.stringify(input), JsonUtil.stringify(output), null, 0));
-                    logs.forEach(line -> writeLog(executionId, node.id(), "INFO", line));
+                    loopBranches.put("loop", List.of());
+                    loopBranches.put("done", doneOutput);
+                    branches.put(node.id(), loopBranches);
+                    outputs.put(node.id(), doneOutput);
                     writeLog(executionId, node.id(), "INFO",
-                            "节点完成：" + title + "，输出 " + output.size() + " 条，耗时 " + duration + "ms");
-                    bus.publish(executionId, "node-success", Map.of("nodeId", node.id(), "count", output.size()));
-
-                    if ("source".equals(node.type()) || "output".equals(node.type())) {
-                        records += output.size();
-                    }
-                } catch (WaitSignal signal) {
-                    long duration = System.currentTimeMillis() - start;
-                    executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
-                            title, node.type(), node.nodeVersion(), "WAITING", duration,
-                            JsonUtil.stringify(input), null, signal.getMessage(), 0));
-                    Map<String, Object> snap = new LinkedHashMap<>();
-                    snap.put("graphJson", graphSource);
-                    snap.put("outputs", outputs);
-                    snap.put("handles", handles);
-                    snap.put("branches", branches);
-                    snap.put("vars", vars);
-                    snap.put("records", records);
-                    snap.put("resumeIndex", i + 1);
-                    snap.put("nodeId", node.id());
-                    snap.put("nodeInput", input);
-                    LocalDateTime until = LocalDateTime.now().plusNanos(signal.waitMillis() * 1_000_000L);
-                    String untilText = until.format(TIME_FORMAT);
-                    executions.saveWait(new WaitState(IdUtil.prefix("WAIT"), executionId,
-                            untilText, i + 1, JsonUtil.stringify(snap),
-                            node.id(), now()));
-                    updateStatus(execution, "WAITING", null, records);
-                    writeLog(executionId, node.id(), "INFO",
-                            signal.getMessage() + "，已异步等待至 " + untilText);
-                    bus.publish(executionId, "waiting", Map.of("nodeId", node.id(), "until", until.toString()));
-                    return;
-                } catch (Exception e) {
-                    long duration = System.currentTimeMillis() - start;
-                    String error = e.getMessage() == null ? e.toString() : e.getMessage();
-                    executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
-                            title, node.type(), node.nodeVersion(), "FAILED", duration,
-                            JsonUtil.stringify(input), null, error, 0));
-                    if (e instanceof NodeLogException nle) {
-                        nle.logs().forEach(line -> writeLog(executionId, node.id(), "INFO", line));
-                    }
-                    writeLog(executionId, node.id(), "ERROR", "节点失败：" + title + " - " + error);
-                    bus.publish(executionId, "node-failed", Map.of("nodeId", node.id(), "error", error));
-                    throw e;
+                            "循环节点完成，共 " + totalBatches + " 批，汇总 " + doneOutput.size() + " 条");
+                    i = bodyEnd + 1;
+                    continue;
                 }
+                NodeResult r = runNode(executionId, flow, execution, node, i,
+                        incoming, outputs, handles, branches, triggerInput,
+                        recordsRef, graphSource, vars);
+                if (r.paused()) {
+                    return;
+                }
+                i++;
             }
+            records = recordsRef[0];
 
             updateStatus(execution, "SUCCESS", null, records);
             writeLog(executionId, null, "INFO", "执行成功，共采集/写入 " + records + " 条");
@@ -389,6 +427,154 @@ public class ExecutionService {
         } catch (Exception e) {
             String error = e.getMessage() == null ? e.toString() : e.getMessage();
             markFailed(execution, error);
+        }
+    }
+
+    /** 循环节点最大迭代轮次，防止错误回边导致死循环。 */
+    private static final int MAX_LOOP_ROUNDS = 100_000;
+
+    /** 单节点执行结果：是否因延时而暂停，以及节点输出行。 */
+    private record NodeResult(boolean paused, List<Map<String, Object>> output) {
+    }
+
+    /**
+     * 找到 loop 节点循环体的末端在拓扑序中的下标。
+     *
+     * <p>循环体 = 从 loop 节点的 loop 出口出发、沿正向边可达、且最终有回边连回 loop 的
+     * 那一段节点。实现上取「所有连回本 loop 节点的边」的源节点在 ordered 中的最大下标；
+     * 若没有回边，则循环体为空（返回 loopIndex），loop 节点退化为一次性透传。</p>
+     */
+    private int findLoopBodyEnd(String loopId, List<GraphNode> ordered,
+                                List<GraphEdge> edges, int loopIndex) {
+        Set<String> tailIds = new HashSet<>();
+        for (GraphEdge e : edges) {
+            if (loopId.equals(e.target()) && !loopId.equals(e.source())) {
+                tailIds.add(e.source());
+            }
+        }
+        int end = loopIndex;
+        for (int k = loopIndex + 1; k < ordered.size(); k++) {
+            if (tailIds.contains(ordered.get(k).id())) {
+                end = Math.max(end, k);
+            }
+        }
+        return end;
+    }
+
+    /**
+     * 判断节点是否是循环体的「末端」：它的输出不再被循环体内其他节点消费。
+     * 末端节点的输出会被汇总到 loop 的 done 分支。
+     */
+    private boolean isLoopBodyTail(GraphNode node, int loopIndex, int bodyEnd,
+                                   List<GraphNode> ordered, List<GraphEdge> edges) {
+        Set<String> bodyIds = new HashSet<>();
+        for (int k = loopIndex + 1; k <= bodyEnd && k < ordered.size(); k++) {
+            bodyIds.add(ordered.get(k).id());
+        }
+        for (GraphEdge e : edges) {
+            if (e.source().equals(node.id()) && bodyIds.contains(e.target())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 执行单个节点：维护日志、节点记录、records 统计与延时断点。
+     *
+     * <p>从原主循环抽取，供普通节点与循环体节点复用。延时暂停时保存断点并返回
+     * {@code paused=true}，由调用方决定是否终止本轮执行。</p>
+     */
+    private NodeResult runNode(String executionId, Flow flow, Execution execution, GraphNode node,
+                               int nodeIndex, Map<String, List<GraphEdge>> incoming,
+                               Map<String, List<Map<String, Object>>> outputs,
+                               Map<String, String> handles,
+                               Map<String, Map<String, List<Map<String, Object>>>> branches,
+                               List<Map<String, Object>> triggerInput, long[] recordsRef,
+                               String graphSource, Map<String, Object> vars) {
+        long start = System.currentTimeMillis();
+        List<Map<String, Object>> input = collectInput(node, incoming, outputs, handles, branches);
+        String title = node.title() == null ? node.type() : node.title();
+
+        writeLog(executionId, node.id(), "INFO", "节点开始：" + title);
+        bus.publish(executionId, "node-start", Map.of("nodeId", node.id(), "title", title));
+
+        try {
+            List<Map<String, Object>> output;
+            String handle = null;
+            List<String> logs = List.of();
+            Map<String, List<Map<String, Object>>> nodeBranches = null;
+
+            if ("trigger".equals(node.type()) && !triggerInput.isEmpty()) {
+                output = triggerInput;
+            } else {
+                NodeExecutor executor = executorRegistry.get(node);
+                NodeExecutor.ExecResult result = executor.execute(
+                        new NodeExecutor.ExecContext(executionId, flow.id(), node, vars),
+                        node.config() == null ? Map.of() : node.config(), input);
+                output = result.output() == null ? List.of() : result.output();
+                handle = result.handle();
+                logs = result.logs() == null ? List.of() : result.logs();
+                nodeBranches = result.branches();
+            }
+
+            outputs.put(node.id(), output);
+            if (handle != null) {
+                handles.put(node.id(), handle);
+            }
+            if (nodeBranches != null) {
+                branches.put(node.id(), nodeBranches);
+            }
+            long duration = System.currentTimeMillis() - start;
+
+            executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
+                    title, node.type(), node.nodeVersion(), "SUCCESS", duration,
+                    previewJson(input), previewJson(output), null, 0));
+            logs.forEach(line -> writeLog(executionId, node.id(), "INFO", line));
+            writeLog(executionId, node.id(), "INFO",
+                    "节点完成：" + title + "，输出 " + output.size() + " 条，耗时 " + duration + "ms");
+            bus.publish(executionId, "node-success", Map.of("nodeId", node.id(), "count", output.size()));
+
+            if ("source".equals(node.type()) || "output".equals(node.type())) {
+                recordsRef[0] += output.size();
+            }
+            return new NodeResult(false, output);
+        } catch (WaitSignal signal) {
+            long duration = System.currentTimeMillis() - start;
+            executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
+                    title, node.type(), node.nodeVersion(), "WAITING", duration,
+                    previewJson(input), null, signal.getMessage(), 0));
+            Map<String, Object> snap = new LinkedHashMap<>();
+            snap.put("graphJson", graphSource);
+            snap.put("outputs", outputs);
+            snap.put("handles", handles);
+            snap.put("branches", branches);
+            snap.put("vars", vars);
+            snap.put("records", recordsRef[0]);
+            snap.put("resumeIndex", nodeIndex + 1);
+            snap.put("nodeId", node.id());
+            snap.put("nodeInput", input);
+            LocalDateTime until = LocalDateTime.now().plusNanos(signal.waitMillis() * 1_000_000L);
+            String untilText = until.format(TIME_FORMAT);
+            executions.saveWait(new WaitState(IdUtil.prefix("WAIT"), executionId,
+                    untilText, nodeIndex + 1, JsonUtil.stringify(snap), node.id(), now()));
+            updateStatus(execution, "WAITING", null, recordsRef[0]);
+            writeLog(executionId, node.id(), "INFO",
+                    signal.getMessage() + "，已异步等待至 " + untilText);
+            bus.publish(executionId, "waiting", Map.of("nodeId", node.id(), "until", until.toString()));
+            return new NodeResult(true, List.of());
+        } catch (Exception e) {
+            long duration = System.currentTimeMillis() - start;
+            String error = e.getMessage() == null ? e.toString() : e.getMessage();
+            executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
+                    title, node.type(), node.nodeVersion(), "FAILED", duration,
+                    previewJson(input), null, error, 0));
+            if (e instanceof NodeLogException nle) {
+                nle.logs().forEach(line -> writeLog(executionId, node.id(), "INFO", line));
+            }
+            writeLog(executionId, node.id(), "ERROR", "节点失败：" + title + " - " + error);
+            bus.publish(executionId, "node-failed", Map.of("nodeId", node.id(), "error", error));
+            throw e;
         }
     }
 
@@ -561,6 +747,11 @@ public class ExecutionService {
         }
         List<Map<String, Object>> parsed = JsonUtil.mapper().convertValue(value, ROWS_TYPE);
         return parsed == null ? List.of() : parsed;
+    }
+
+    /** 落库用的节点 I/O 序列化：只留预览，完整数据仍在执行内存中流转。 */
+    private String previewJson(Object rows) {
+        return JsonUtil.stringifyPreview(rows, ioPreviewRows, ioPreviewChars);
     }
 
     private static String now() {

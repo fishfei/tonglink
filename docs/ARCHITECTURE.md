@@ -143,7 +143,7 @@ frontend/
 - 基于 **`@vue-flow/core` 1.48.x** 及 `background` / `controls` / `minimap` / `node-resizer` 配套包；自定义节点组件、自定义贝塞尔边。
 - 交互与原型保持一致：**单击选中并可拖动，双击打开属性配置**，Delete 删除，拖拽端口连线，滚轮缩放。
 - 保存时把 `nodes[]`（id/type/subtype/position/config）与 `edges[]`（id/source/target/sourceHandle/targetHandle）序列化为流程 JSON。
-- 连线前做环检测（拓扑排序），有环则拒绝并提示；流程发布时后端再校验一次。
+- 连线前做环检测（拓扑排序），有环则拒绝并提示；流程发布时后端再校验一次。例外：连向循环分批节点（logic:loop）的回边是合法的迭代驱动边，校验时会忽略它，其余环仍被拒绝。
 - 撤销/重做用快照栈（限制 50 步）。
 
 **c. 状态与权限**
@@ -492,7 +492,7 @@ sequenceDiagram
 | Modbus TCP | j2mod 3.2.1 | Apache-2.0 | 轮询读写 | 保持/输入寄存器、线圈、离散输入；单/多站号 |
 | MQTT | Eclipse Paho | EPL/Apache 双许可 | 订阅 | 通配符主题、QoS |
 | HTTP/REST | Spring `RestClient` | Apache-2.0 | 请求 | 支持凭据引用 |
-| JDBC | MySQL / Oracle / PostgreSQL / SQL Server 驱动 | 各厂商 | 查询/CRUD | 支持 select/insert/update/delete/execute |
+| JDBC | MySQL / Oracle / PostgreSQL / SQL Server 驱动 | 各厂商 | 查询/CRUD | 支持 select/insert/update/delete/execute；批量写入自动分批，SQL 支持 `{{ $json.x }}` 占位符 |
 | Kafka | spring-kafka | Apache-2.0 | 消费 | 消费组与位点策略 |
 | 飞书多维表格 | 飞书开放 API（自建应用凭据） | - | 写入/查询 | 新增/更新/查询/删除记录 |
 
@@ -515,6 +515,40 @@ sequenceDiagram
 `execution_wait.snapshot_json`，标记执行为 `WAITING` 并释放工作线程；到期恢复时把这份输入
 原样写回该节点的 `output_json` 并放入执行上下文，下游节点因此可以拿到完整数据，而不是空列表。
 手动运行始终执行当前草稿图，定时 / 外部触发执行发布快照；条件节点按 `sourceHandle` 逐行分流。
+
+### 9.4 循环分批节点（大批量数据同步）
+
+新增 `logic:loop` 节点，用分批循环的方式解决「一次读入几万条、
+单条 INSERT 过大导致超时或超出包大小」的问题。节点有两个出口：
+
+- `loop`：每批数据从这里流向循环体，循环体最后一条连线接回本节点的 `in` 端口，驱动下一批；
+- `done`：全部分批处理完成后，从循环体末端节点汇总的输出从这里流出，供收尾节点使用。
+
+实现要点：
+
+- **图校验**：连向 loop 节点的回边（`target` 为 loop 节点且源不是它自己）在环检测与拓扑排序时
+  被忽略（`FlowService.isLoopBackEdge`），因此这类合法回边不会报「有环路」，其余非 loop 环仍被拒绝。
+- **引擎驱动**：执行引擎遇到 loop 节点时，按 `batchSize`（1~5000）把输入切成 N 批，逐批执行
+  loop 与回边末端之间的循环体节点；每批独立记录节点日志，超过 `MAX_LOOP_ROUNDS` 轮报错，防止死循环。
+- **批次元信息**：每批行会带上 `__loopBatch` / `__loopTotal`（仅用于日志追踪），写入类节点会自动
+  过滤这些字段，不会落库。
+- **数据库节点配合**：所有数据库节点（MySQL / PostgreSQL / Oracle / SQL Server / MongoDB）的批量
+  写入按 `batchSize` 切成多条 SQL 分别执行，不再受旧版单条 500 行上限约束；SQL 中的
+  `{{ $json.xxx }}` 会被替换为第一行输入值。
+- **分页读取模式**：loop 节点的「分批方式」选 `paged` 时，不再一次性收完上游数据再切批，而是
+  每轮向循环体内的数据库查询节点注入 `pageSize` / `pageOffset`，由 SQL 的 `LIMIT/OFFSET`
+  只读一批；引擎按该查询节点本轮实际返回的行数推进 offset，返回少于一批即结束。进度仍只存在
+  执行实例运行状态里，不在目标库建位点表。未写 LIMIT 的查询会自动追加（MySQL/PostgreSQL）；
+  Oracle/SQL Server 在自定义 SQL 里写原生分页即可复用占位符。
+
+> 位点与进度保存在执行实例的运行状态中，不需要在目标库新建同步状态表。存量数据导入推荐
+> 「循环分批（分页读取）→ 数据库查询 → 数据库批量写入（UPSERT）」，不要先把全量数据读入内存；
+> 增量同步继续用定时流程按业务更新时间拉取近窗口数据，两种模式共用同一套节点。
+
+**大批量日志的可读性**：节点输入/输出落库时只保留前 20 行、最多 20 万字符的预览（可通过
+`tonglink.execution.io-preview-rows` / `io-preview-chars` 调整），完整数据仍在执行内存中供下游使用。
+执行日志页的节点列表与日志都走服务端分页，节点 I/O 点开才按记录 ID 单独获取，前端再兜一层
+字符上限，避免 5 万条执行的十几 MB 输入输出把浏览器渲染线程打满。
 
 ---
 
@@ -609,7 +643,7 @@ tonglink-studio/
 | 3 | 配置管理 | 项目、数据源（类型化连接与认证表单）、变量、导入导出、单条/全部导出按名称命名 | 与原型交互一致，数据可持久化 |
 | 4 | 流程编排 | DAG 画布（@vue-flow/core）、单击拖动/双击配置、节点库、连线校验、撤销重做、流程版本与发布、导入导出 | 与原型交互一致，JSON 可往返 |
 | 5 | 节点体系 | 触发器（秒/分/Cron）、OPC UA、Modbus、S7comm、MQTT、HTTP、5 种数据库 CRUD、Kafka、飞书多维表格、Node/Python 代码、条件/合并/延时、时序库/HTTP 推送/告警输出 | 每类节点属性由 Schema 驱动，数据库节点按操作类型联动 |
-| 6 | 执行与调度 | DAG 拓扑执行、条件分支、重试、超时、取消、进程内队列、轻量 `@Scheduled` 调度、节点级日志与采集条数 | 手动与定时执行都生成完整日志 |
+| 6 | 执行与调度 | DAG 拓扑执行、条件分支、循环分批（Loop Over Items）、数据库批量写入、重试、超时、取消、进程内队列、轻量 `@Scheduled` 调度、节点级日志与采集条数 | 手动与定时执行都生成完整日志 |
 | 7 | 代码运行 | Task Runner 内部模式（默认）+ 外部模式（可选容器）、模块白名单、超时与资源限制 | 单容器可跑代码节点；死循环不影响主进程 |
 | 8 | 看板与日志 | KPI、趋势/柱状/状态图、下次执行时间、采集条数、异常点、执行列表与节点时间线、输入/输出 JSON、失败详情与筛选 | 与原型展示一致且数据真实 |
 | 9 | AI 能力 | 自然语言生成流程（结构化草稿）、执行失败诊断卡、数据异常问答、三处嵌入入口 | 生成结果可校验、可落库，诊断有根因与修复步骤 |

@@ -34,7 +34,7 @@ const SUBTYPE_ICON: Record<string, string> = {
   mysql: 'database', oracle: 'database', postgres: 'database',
   sqlserver: 'database', mongodb: 'database',
   nodejs: 'code', python: 'code',
-  condition: 'branch', filter: 'filter', merge: 'merge', delay: 'hourglass',
+  condition: 'branch', filter: 'filter', merge: 'merge', delay: 'hourglass', loop: 'loop',
   timeseries: 'database', feishu_bitable: 'table', webhook: 'send', alert: 'bell'
 }
 const TYPE_ICON: Record<string, string> = {
@@ -48,6 +48,9 @@ const soft = computed(() => props.data.soft || '#f1f5f9')
 
 /** 条件分支必须有两个独立输出端口，才能分别连接不同的下游节点（提供 true/false 分支）。 */
 const isCondition = computed(() => props.data.type === 'logic' && props.data.subtype === 'condition')
+
+/** 循环分批节点：loop 出口连循环体并接回本节点，done 出口连收尾节点。 */
+const isLoop = computed(() => props.data.type === 'logic' && props.data.subtype === 'loop')
 
 /** 合并节点按上游连线数量渲染独立输入端口（工作流风格），每条连线占一个箭头位置。 */
 const isMerge = computed(() => props.data.type === 'logic' && props.data.subtype === 'merge')
@@ -84,9 +87,15 @@ function mergeTop(index: number, total: number) {
       <span v-else-if="data.runStatus === 'RUNNING'" class="dflow-run-badge running" title="执行中">…</span>
       <template v-if="isCondition">
         <Handle id="true" type="source" :position="Position.Right" class="dflow-handle dflow-handle-out branch-true" :style="{ top: '38%' }" />
-        <span class="branch-tag branch-tag-true" title="条件成立的输出端口">T</span>
+        <span class="branch-tag branch-tag-true" title="条件成立的输出端口">true</span>
         <Handle id="false" type="source" :position="Position.Right" class="dflow-handle dflow-handle-out branch-false" :style="{ top: '74%' }" />
-        <span class="branch-tag branch-tag-false" title="条件不成立的输出端口">F</span>
+        <span class="branch-tag branch-tag-false" title="条件不成立的输出端口">false</span>
+      </template>
+      <template v-else-if="isLoop">
+        <Handle id="loop" type="source" :position="Position.Right" class="dflow-handle dflow-handle-out branch-true" :style="{ top: '38%' }" />
+        <span class="branch-tag branch-tag-true" title="循环体端口：连到循环体并把末端接回本节点">loop</span>
+        <Handle id="done" type="source" :position="Position.Right" class="dflow-handle dflow-handle-out branch-false" :style="{ top: '74%' }" />
+        <span class="branch-tag branch-tag-false" title="完成端口：循环结束后从这里流出">done</span>
       </template>
       <Handle v-else id="out" type="source" :position="Position.Right" class="dflow-handle dflow-handle-out" />
     </div>
@@ -196,21 +205,25 @@ function mergeTop(index: number, total: number) {
 /* 条件节点的两个输出端口用颜色区分，连线从各自端口拖出 */
 .dflow-handle.branch-true { border-color: #059669 !important; background: #ecfdf5 !important; }
 .dflow-handle.branch-false { border-color: #dc2626 !important; background: #fef2f2 !important; }
+/* 分支标签：紧贴端口右侧的小字标签，显示完整单词（true/false、loop/done），不遮挡连线拖拽 */
 .branch-tag {
   position: absolute;
-  right: -10px;
-  width: 11px;
-  height: 11px;
-  border-radius: 3px;
-  font-size: 8px;
-  font-weight: 800;
-  line-height: 11px;
+  left: calc(100% + 4px);
+  padding: 0 4px;
+  height: 14px;
+  min-width: 18px;
+  box-sizing: border-box;
+  border-radius: 7px;
+  font-size: 9px;
+  font-weight: 500;
+  line-height: 12px;
   text-align: center;
-  z-index: 2;
+  white-space: nowrap;
+  z-index: 5;
   pointer-events: none;
 }
-.branch-tag-true { top: calc(38% - 5.5px); color: #047857; background: #d1fae5; }
-.branch-tag-false { top: calc(74% - 5.5px); color: #b91c1c; background: #fee2e2; }
+.branch-tag-true { top: calc(38% - 7px); color: #0f766e; background: #ecfdf5; border: 1px solid #d1fae5; }
+.branch-tag-false { top: calc(74% - 7px); color: #b91c1c; background: #fef2f2; border: 1px solid #fee2e2; }
 /* 合并节点：左侧多个输入端口按连线数量均匀分布，旁边标注序号 */
 .dflow-handle.merge-handle { border-color: #7c3aed !important; }
 .merge-port-tag {

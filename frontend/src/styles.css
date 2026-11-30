@@ -275,6 +275,12 @@ body {
 .io-error { margin-top: 6px; font-size: 11px; color: #b91c1c; background: #fef2f2; padding: 6px 8px; border-radius: 5px; white-space: pre-wrap; }
 .inline-log-console { background: #0f172a; color: #cbd5e1; padding: 10px; border-radius: 6px; font-family: monospace; font-size: 11px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; line-height: 1.6; }
 .inline-log-console .log-error { color: #fca5a5; }
+/* 日志页按需读取 I/O：节点列表只给元信息，点开按钮才拉该节点的预览 */
+.io-load-btn { margin-left: auto; height: 22px; padding: 0 8px; border: 1px solid var(--border); border-radius: 5px; background: #fff; color: var(--primary); font-size: 11px; cursor: pointer; }
+.io-load-btn:hover:not(:disabled) { border-color: var(--primary); background: var(--primary-soft); }
+.io-load-btn:disabled { opacity: .6; cursor: default; }
+.io-load-btn.more-btn { display: block; margin: 8px auto; }
+.io-page-hint { font-size: 11px; margin: -4px 0 6px; }
 
 /* 日志 Tab：左侧记录列表 + 右侧流程图与输入输出 */
 .log-explorer { display: flex; flex-direction: column; flex: 1; min-height: 0; }

@@ -53,6 +53,21 @@ public class ExecutionRepository {
             rs.getString("error_message"),
             rs.getInt("retry_count"));
 
+    /** 节点列表只取元信息，不把 input_json / output_json 拖到网络上。 */
+    private static final RowMapper<ExecutionNode> NODE_SUMMARY = (rs, i) -> new ExecutionNode(
+            rs.getString("id"),
+            rs.getString("execution_id"),
+            rs.getString("node_id"),
+            nullToEmpty(rs.getString("node_title")),
+            rs.getString("node_type"),
+            rs.getString("node_version"),
+            rs.getString("status"),
+            rs.getLong("duration_ms"),
+            null,
+            null,
+            rs.getString("error_message"),
+            rs.getInt("retry_count"));
+
     private static final RowMapper<WaitState> WAIT_STATE = (rs, i) -> new WaitState(
             rs.getString("id"),
             rs.getString("execution_id"),
@@ -278,10 +293,34 @@ public class ExecutionRepository {
                 n.status(), n.durationMs(), n.inputJson(), n.outputJson(), n.errorMessage(), n.retryCount());
     }
 
-    /** 查询某次执行的节点时间线。 */
+    /** 查询某次执行的节点时间线（含 I/O，供脚本与兼容调用使用）。 */
     public List<ExecutionNode> nodes(String executionId) {
         return jdbc.query("SELECT * FROM execution_node WHERE execution_id=? ORDER BY id",
                 EXECUTION_NODE, executionId);
+    }
+
+    /** 节点时间线分页：只返回元信息，I/O 由 {@link #node(String, String)} 按需取。 */
+    public List<ExecutionNode> nodePage(String executionId, int page, int size) {
+        return jdbc.query("""
+                SELECT id,execution_id,node_id,node_title,node_type,node_version,status,
+                       duration_ms,error_message,retry_count
+                FROM execution_node WHERE execution_id=? ORDER BY id LIMIT ? OFFSET ?
+                """, NODE_SUMMARY, executionId, size, Math.max(0, page - 1) * size);
+    }
+
+    /** 节点时间线总数，供日志页分页。 */
+    public long nodeCount(String executionId) {
+        Long n = jdbc.queryForObject("SELECT COUNT(1) FROM execution_node WHERE execution_id=?",
+                Long.class, executionId);
+        return n == null ? 0L : n;
+    }
+
+    /** 按记录 ID 读取单个节点的完整 I/O（仍已在写入端做过预览截断）。 */
+    public ExecutionNode node(String executionId, String nodeRecordId) {
+        List<ExecutionNode> rows = jdbc.query(
+                "SELECT * FROM execution_node WHERE execution_id=? AND id=?",
+                EXECUTION_NODE, executionId, nodeRecordId);
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
     /** 追加一条日志。 */
@@ -298,6 +337,19 @@ public class ExecutionRepository {
     public List<ExecutionLog> logs(String executionId, long after, int limit) {
         return jdbc.query("SELECT * FROM execution_log WHERE execution_id=? AND seq>? ORDER BY seq LIMIT ?",
                 EXECUTION_LOG, executionId, after, limit);
+    }
+
+    /** 日志分页：按 seq 升序，供日志页「加载更多」。 */
+    public List<ExecutionLog> logPage(String executionId, int page, int size) {
+        return jdbc.query("SELECT * FROM execution_log WHERE execution_id=? ORDER BY seq LIMIT ? OFFSET ?",
+                EXECUTION_LOG, executionId, size, Math.max(0, page - 1) * size);
+    }
+
+    /** 某次执行的日志总条数。 */
+    public long logCount(String executionId) {
+        Long n = jdbc.queryForObject("SELECT COUNT(1) FROM execution_log WHERE execution_id=?",
+                Long.class, executionId);
+        return n == null ? 0L : n;
     }
 
     /** 取当前最大序号，新日志在其基础上 +1，保证严格递增。 */

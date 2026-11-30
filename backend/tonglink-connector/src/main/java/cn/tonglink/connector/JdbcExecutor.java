@@ -60,7 +60,10 @@ public class JdbcExecutor implements NodeExecutor {
         String subtype = context.node() == null ? "" : context.node().subtype();
         String defaultOperation = "timeseries".equals(subtype) ? "insert" : "select";
         String operation = String.valueOf(config.getOrDefault("operation", defaultOperation));
-        String sql = buildSql(operation, config, input);
+        // 执行前把 SQL 中的 {{ $json.xxx }} 占位符替换为第一行输入值，支持分页拉取：
+        // 例如 WHERE updated_at > {{ $json.lastTs }} LIMIT {{ $json.pageSize }}
+        Map<String, Object> bindings = input == null || input.isEmpty() ? Map.of() : input.get(0);
+        String sql = renderSql(buildSql(operation, config, input), bindings);
         String connectionId = String.valueOf(
                 config.getOrDefault("connection", config.getOrDefault("datasource", "")));
 
@@ -79,13 +82,26 @@ public class JdbcExecutor implements NodeExecutor {
                 String.valueOf(conn.getOrDefault("password", "")));
              Statement statement = c.createStatement()) {
             statement.setQueryTimeout(30);
-            boolean hasResultSet = statement.execute(sql);
-            if (hasResultSet) {
-                return new ExecResult(readRows(statement.getResultSet()), null);
+            // 批量写入：把大批输入切成多条 SQL 分别执行，避免单条语句过大触发包大小/超时限制。
+            // 查询类语句只有一条，直接走单条执行路径。
+            List<String> statements = isWrite(operation) ? batchStatements(operation, config, input) : List.of(sql);
+            long totalAffected = 0;
+            List<Map<String, Object>> firstRows = null;
+            for (String one : statements) {
+                boolean hasResultSet = statement.execute(one);
+                if (hasResultSet) {
+                    firstRows = readRows(statement.getResultSet());
+                } else {
+                    totalAffected += Math.max(0, statement.getUpdateCount());
+                }
+            }
+            if (firstRows != null) {
+                return new ExecResult(firstRows, null);
             }
             Map<String, Object> row = new LinkedHashMap<>();
-            row.put("affected", statement.getUpdateCount());
-            row.put("sql", sql);
+            row.put("affected", totalAffected);
+            row.put("batches", statements.size());
+            row.put("sql", sql.length() > 500 ? sql.substring(0, 500) + "..." : sql);
             return new ExecResult(List.of(row), null);
         } catch (Exception e) {
             // 演示流程可降级；测试/生产流程把 simulateOnError 设为 false，让失败真实暴露
@@ -132,6 +148,80 @@ public class JdbcExecutor implements NodeExecutor {
         return new ExecResult(List.of(row), null);
     }
 
+    /** 写操作才需要分批处理；查询类保持单条。 */
+    private boolean isWrite(String operation) {
+        String op = operation == null ? "" : operation.toLowerCase();
+        return op.equals("insert") || op.equals("update") || op.equals("delete");
+    }
+
+    /**
+     * 把大批写入切成多条 SQL。每批条数来自节点配置 {@code batchSize}，默认 1000，
+     * 上限 5000（与 LoopExecutor 一致）。固定 values 的单行写入不切分。
+     */
+    private List<String> batchStatements(String operation, Map<String, Object> config,
+                                         List<Map<String, Object>> input) {
+        String table = String.valueOf(config.getOrDefault("table", "plant.events"));
+        String columns = String.valueOf(config.getOrDefault("columns", "*"));
+        String where = String.valueOf(config.getOrDefault("where", "1=1"));
+        if ("null".equals(where) || where.isBlank()) {
+            where = "1=1";
+        }
+        if (!"insert".equalsIgnoreCase(operation)) {
+            // update / delete 通常是全表或条件操作，保持单条由 SQL 自身的 WHERE 控制
+            return List.of(buildSql(operation, config, input));
+        }
+        Map<String, Object> fixed = asMap(config.get("values"));
+        if (fixed != null && !fixed.isEmpty()) {
+            return List.of(buildSql(operation, config, input));
+        }
+        int batchSize = batchSize(config);
+        int total = input == null ? 0 : input.size();
+        if (total == 0) {
+            return List.of(buildSql(operation, config, input));
+        }
+        List<String> list = new ArrayList<>();
+        for (int from = 0; from < total; from += batchSize) {
+            int to = Math.min(from + batchSize, total);
+            list.add(renderSql(insertSql(table, columns, config, input, from, to),
+                    input.get(from)));
+        }
+        return list;
+    }
+
+    /** 解析写入批次大小，限制在 1 ~ 5000。 */
+    private int batchSize(Map<String, Object> config) {
+        long raw;
+        try {
+            raw = Long.parseLong(String.valueOf(config.getOrDefault("batchSize", 1000)).trim());
+        } catch (NumberFormatException e) {
+            raw = 1000;
+        }
+        return (int) Math.max(1, Math.min(raw, 5000));
+    }
+
+    /**
+     * 把 SQL 中的 {@code {{ $json.xxx }}} 占位符替换成第一行输入值。
+     *
+     * <p>用于分页拉取等动态场景：节点配置里的 SQL 是静态的，但可以用上游输出把
+     * WHERE / LIMIT 的参数带进来。找不到的键替换为空串，数字直接渲染，字符串做转义。</p>
+     */
+    private String renderSql(String sql, Map<String, Object> bindings) {
+        if (sql == null || sql.isBlank() || bindings == null || bindings.isEmpty()) {
+            return sql;
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\\{\\{\\s*\\$json\\.([A-Za-z0-9_]+)\\s*\\}\\}").matcher(sql);
+        StringBuilder out = new StringBuilder();
+        while (m.find()) {
+            String key = m.group(1);
+            Object value = bindings.get(key);
+            String rendered = value == null ? "" : String.valueOf(value).replace("'", "''");
+            m.appendReplacement(out, java.util.regex.Matcher.quoteReplacement(rendered));
+        }
+        m.appendTail(out);
+        return out.toString();
+    }
+
     /**
      * 按操作类型拼装 SQL。
      *
@@ -150,9 +240,27 @@ public class JdbcExecutor implements NodeExecutor {
             case "update" -> "UPDATE " + table + " SET " + valuesToSet(config.get("values"))
                     + " WHERE " + where;
             case "delete" -> "DELETE FROM " + table + " WHERE " + where;
-            case "execute" -> String.valueOf(config.getOrDefault("sql", "SELECT 1"));
-            default -> "SELECT " + columns + " FROM " + table + " WHERE " + where;
+            case "execute" -> withPaging(String.valueOf(config.getOrDefault("sql", "SELECT 1")), config);
+            default -> withPaging("SELECT " + columns + " FROM " + table + " WHERE " + where, config);
         };
+    }
+
+    /**
+     * 分页读取模式下，查询类 SQL 自动带上 LIMIT/OFFSET，参数由 loop 节点每轮注入。
+     * 用户已在 SQL 里写了 LIMIT（含占位符）时不重复追加。
+     */
+    private String withPaging(String sql, Map<String, Object> config) {
+        if (!Boolean.parseBoolean(String.valueOf(config.getOrDefault("paged", false)))) {
+            return sql;
+        }
+        String base = sql == null ? "" : sql.stripTrailing();
+        while (base.endsWith(";")) {
+            base = base.substring(0, base.length() - 1).stripTrailing();
+        }
+        if (base.toLowerCase().contains(" limit ")) {
+            return base;
+        }
+        return base + " LIMIT {{ $json.pageSize }} OFFSET {{ $json.pageOffset }}";
     }
 
     /**
@@ -164,6 +272,13 @@ public class JdbcExecutor implements NodeExecutor {
      */
     private String insertSql(String table, String columns, Map<String, Object> config,
                              List<Map<String, Object>> input) {
+        return insertSql(table, columns, config, input,
+                0, input == null ? 0 : input.size());
+    }
+
+    /** 生成 INSERT 语句，只写入 [from, to) 区间的输入行（供分批执行使用）。 */
+    private String insertSql(String table, String columns, Map<String, Object> config,
+                             List<Map<String, Object>> input, int from, int to) {
         Map<String, Object> fixed = asMap(config.get("values"));
         if (fixed != null && !fixed.isEmpty()) {
             return "INSERT INTO " + table + " (" + columns + ") VALUES (" + valuesClause(config) + ")";
@@ -174,26 +289,33 @@ public class JdbcExecutor implements NodeExecutor {
         List<String> cols = insertColumns(columns, input);
         StringBuilder sql = new StringBuilder("INSERT INTO ").append(table)
                 .append(" (").append(String.join(",", cols)).append(") VALUES ");
-        int max = Math.min(input.size(), 500);
-        for (int i = 0; i < max; i++) {
-            if (i > 0) sql.append(',');
+        int rows = 0;
+        for (int i = from; i < to && i < input.size(); i++) {
+            if (rows > 0) sql.append(',');
             sql.append('(');
             for (int j = 0; j < cols.size(); j++) {
                 if (j > 0) sql.append(',');
                 sql.append(literal(input.get(i).get(cols.get(j))));
             }
             sql.append(')');
+            rows++;
         }
         return sql.toString();
     }
 
     /** INSERT 字段列表：优先用配置，未配置时取第一条输入的全部字段。 */
     private List<String> insertColumns(String columns, List<Map<String, Object>> input) {
+        List<String> result;
         if (columns == null || columns.isBlank() || "*".equals(columns)) {
-            return input.isEmpty() ? List.of() : new ArrayList<>(input.get(0).keySet());
+            result = input.isEmpty() ? List.of() : new ArrayList<>(input.get(0).keySet());
+        } else {
+            result = java.util.Arrays.stream(columns.split(","))
+                    .map(String::trim).filter(s -> !s.isEmpty()).toList();
         }
-        return java.util.Arrays.stream(columns.split(","))
-                .map(String::trim).filter(s -> !s.isEmpty()).toList();
+        // 过滤 Loop 节点注入的批次元信息，避免被当作业务字段写入目标表
+        return result.stream()
+                .filter(c -> !c.startsWith("__loop"))
+                .toList();
     }
 
     /** 把值转成 SQL 字面量；数字/布尔不加引号，null 写 NULL，字符串做转义。 */

@@ -134,10 +134,41 @@ public class ExecutionController {
         return Result.ok(e);
     }
 
-    /** 节点时间线。 */
+    /** 节点时间线（兼容旧调用，不含大 I/O 的分页请走 /nodes/page）。 */
     @GetMapping("/api/v1/executions/{id}/nodes")
     public Result<List<ExecutionNode>> nodes(@PathVariable String id) {
         return Result.ok(repo.nodes(id));
+    }
+
+    /**
+     * 节点时间线分页，只返回元信息。
+     *
+     * <p>大批量执行的节点记录可能有几十条，每条自带输入/输出 JSON。日志页先拿这一份轻量
+     * 列表画图，用户点开某个节点时才去 {@code /nodes/{recordId}/io} 取该节点的预览。</p>
+     */
+    @GetMapping("/api/v1/executions/{id}/nodes/page")
+    public Result<Map<String, Object>> nodePage(@PathVariable String id,
+                                                @RequestParam(defaultValue = "1") int page,
+                                                @RequestParam(defaultValue = "20") int size) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.min(Math.max(size, 1), 100);
+        long total = repo.nodeCount(id);
+        return Result.ok(Map.of(
+                "items", repo.nodePage(id, safePage, safeSize),
+                "total", total,
+                "page", safePage,
+                "size", safeSize,
+                "totalPages", Math.max(1, (total + safeSize - 1) / safeSize)));
+    }
+
+    /** 单个节点的输入/输出（写入端已截断为预览），按需加载。 */
+    @GetMapping("/api/v1/executions/{id}/nodes/{recordId}/io")
+    public Result<ExecutionNode> nodeIo(@PathVariable String id, @PathVariable String recordId) {
+        ExecutionNode node = repo.node(id, recordId);
+        if (node == null) {
+            throw new ApiException(Codes.NOT_FOUND, "节点记录不存在");
+        }
+        return Result.ok(node);
     }
 
     /** 执行日志，{@code after} 用于增量拉取。 */
@@ -146,5 +177,21 @@ public class ExecutionController {
                                            @RequestParam(defaultValue = "0") long after,
                                            @RequestParam(defaultValue = "500") int limit) {
         return Result.ok(repo.logs(id, after, Math.min(Math.max(limit, 1), 2000)));
+    }
+
+    /** 执行日志分页，供日志页分批加载，避免一次渲染上千行。 */
+    @GetMapping("/api/v1/executions/{id}/logs/page")
+    public Result<Map<String, Object>> logPage(@PathVariable String id,
+                                               @RequestParam(defaultValue = "1") int page,
+                                               @RequestParam(defaultValue = "100") int size) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.min(Math.max(size, 1), 500);
+        long total = repo.logCount(id);
+        return Result.ok(Map.of(
+                "items", repo.logPage(id, safePage, safeSize),
+                "total", total,
+                "page", safePage,
+                "size", safeSize,
+                "totalPages", Math.max(1, (total + safeSize - 1) / safeSize)));
     }
 }

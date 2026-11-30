@@ -99,6 +99,57 @@ watch(graphSignature, (now, before) => {
   markDirty()
 })
 
+// ---- 撤销 / 重做（每次图变更前的快照入栈，Ctrl+Z 回退）----
+type GraphSnapshot = { nodes: any[]; edges: any[] }
+const undoStack: GraphSnapshot[] = []
+const redoStack: GraphSnapshot[] = []
+const HISTORY_LIMIT = 60
+
+function snapshot(): GraphSnapshot {
+  return {
+    nodes: JSON.parse(JSON.stringify(nodes.value)),
+    edges: JSON.parse(JSON.stringify(edges.value))
+  }
+}
+
+/** 在任何改变图结构的用户操作「之前」调用，记录当前状态供 Ctrl+Z 回退。 */
+function recordHistory() {
+  undoStack.push(snapshot())
+  if (undoStack.length > HISTORY_LIMIT) undoStack.shift()
+  redoStack.length = 0
+}
+
+function applySnapshot(s: GraphSnapshot) {
+  hydrating = true
+  nodes.value = s.nodes
+  edges.value = s.edges
+  syncMergeInputs()
+  savedSignature = graphSignature()
+  markDirty()
+  nextTick(() => { hydrating = false })
+}
+
+function undo() {
+  if (!undoStack.length) { ElMessage.info('没有可撤销的操作'); return }
+  const current = snapshot()
+  const prev = undoStack.pop()!
+  redoStack.push(current)
+  applySnapshot(prev)
+}
+
+function redo() {
+  if (!redoStack.length) { ElMessage.info('没有可重做的操作'); return }
+  const current = snapshot()
+  const next = redoStack.pop()!
+  undoStack.push(current)
+  applySnapshot(next)
+}
+
+function clearHistory() {
+  undoStack.length = 0
+  redoStack.length = 0
+}
+
 // 多选框选：默认左键在空白处拖动即框选（工作流风格），平移改用中键/右键。
 // 不依赖 VueFlow 内置 selectionKeyCode（其 prop 只接受 Boolean/null），自己画选框并写自定义选中标记。
 const selectionRect = ref<{ left: number; top: number; width: number; height: number } | null>(null)
@@ -152,6 +203,11 @@ const NODE_THEME: Record<string, any> = {
   code: { color: '#059669', soft: '#ecfdf5' },
   logic: { color: '#d97706', soft: '#fffbeb' },
   output: { color: '#dc2626', soft: '#fef2f2' }
+}
+
+// 节点库图标优先按 subtype 覆盖：后端节点定义更新前也能显示正确图标
+const PALETTE_ICON_BY_SUBTYPE: Record<string, string> = {
+  loop: 'loop'
 }
 
 const PROTOCOL_MAP: Record<string, string> = {
@@ -322,13 +378,22 @@ function statusTag(s: string) {
   return s === 'SUCCESS' ? 'success' : (s === 'FAILED' ? 'danger' : (s === 'RUNNING' ? 'warning' : 'info'))
 }
 
-function prettyJson(raw: any) {
+/** 内联日志面板同样限制渲染体积：大批量执行只展示预览片段。 */
+function prettyJson(raw: any, limit = 12000) {
   if (!raw) return '—'
+  let obj: any
   try {
-    return JSON.stringify(JSON.parse(raw), null, 2)
+    obj = typeof raw === 'string' ? JSON.parse(raw) : raw
   } catch {
-    return String(raw)
+    return String(raw).slice(0, limit)
   }
+  if (obj && obj.truncated === true && Array.isArray(obj.preview)) {
+    const head = `共 ${obj.totalRows} 条，仅显示前 ${obj.preview.length} 条：\n`
+    const body = JSON.stringify(obj.preview, null, 2)
+    return head + (body.length > limit ? body.slice(0, limit) + '\n…（已截断）' : body)
+  }
+  const text = JSON.stringify(obj, null, 2) ?? String(obj)
+  return text.length > limit ? text.slice(0, limit) + '\n…（已截断）' : text
 }
 
 /** 新节点不与已有节点重叠；优先排在上游节点右侧，形成从左到右的流水线布局。 */
@@ -345,6 +410,7 @@ function findFreePosition(preferred: { x: number; y: number }) {
 
 async function selectFlow(flow: any) {
   hydrating = true
+  clearHistory()
   current.value = flow
   dirty.value = false
   const graph = parseGraph(flow)
@@ -460,16 +526,30 @@ async function switchFlow(flow: any) {
   }
 }
 
+/** 编排页内联面板：点开节点才读取该节点的输入/输出预览。 */
+async function loadInlineIo(node: any) {
+  if (!activeExecution.value || node.ioData || node.ioLoading) return
+  node.ioLoading = true
+  try {
+    const io: any = await api.executionNodeIo(activeExecution.value.id, node.id)
+    node.inputJson = io.inputJson
+    node.outputJson = io.outputJson
+    node.ioData = true
+  } finally {
+    node.ioLoading = false
+  }
+}
+
 async function refreshActiveExecution() {
   if (!activeExecution.value) return false
   const id = activeExecution.value.id
-  const [execution, nodeRows, lines]: any[] = await Promise.all([
-    api.execution(id), api.executionNodes(id), api.executionLogs(id)
+  const [execution, nodeResult, logResult]: any[] = await Promise.all([
+    api.execution(id), api.executionNodePage(id, 1, 20), api.executionLogPage(id, 1, 100)
   ])
   activeExecution.value = execution
-  execNodes.value = nodeRows
-  execLogs.value = lines
-  const statuses = runStatusMap(nodeRows)
+  execNodes.value = nodeResult.items || []
+  execLogs.value = logResult.items || []
+  const statuses = runStatusMap(execNodes.value)
   nodes.value = decoratedNodes(nodes.value, statuses)
   edges.value = decoratedEdges(edges.value, statuses)
   current.value.lastRun = execution.startTime
@@ -584,16 +664,27 @@ async function restoreVersion(v: any) {
   ElMessage.success(`已恢复 v${v.version} 到草稿，确认后点「发布」生效`)
 }
 
-/** 选中节点后按 Delete / Backspace 删除节点及其连线；输入框内不拦截。 */
+/** 画布快捷键：Ctrl/Cmd+Z 撤销、Ctrl/Cmd+Shift+Z 或 Ctrl+Y 重做；选中后 Delete 删除。输入框内不拦截。 */
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Delete' && e.key !== 'Backspace') return
   const target = e.target as HTMLElement | null
   if (target && (['INPUT', 'TEXTAREA'].includes(target.tagName) || target.isContentEditable)) return
+  const mod = e.ctrlKey || e.metaKey
+  const isUndo = mod && e.key.toLowerCase() === 'z' && !e.shiftKey
+  const isRedo = mod && ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y')
+  if (isUndo || isRedo) {
+    if (drawer.value || managerVisible.value || timelineVisible.value || projectDialog.value || aiVisible.value) return
+    if (!current.value) return
+    e.preventDefault()
+    if (isUndo) undo(); else redo()
+    return
+  }
+  if (e.key !== 'Delete' && e.key !== 'Backspace') return
   if (drawer.value || managerVisible.value || timelineVisible.value || projectDialog.value || aiVisible.value) return
   const selectedIds = new Set(nodes.value.filter((n: any) => n.selected).map((n: any) => n.id))
   const selectedEdgeIds = new Set(edges.value.filter((ed: any) => ed.selected).map((ed: any) => ed.id))
   if (!selectedIds.size && !selectedEdgeIds.size) return
   e.preventDefault()
+  recordHistory()
   nodes.value = nodes.value.filter((n: any) => !selectedIds.has(n.id))
   edges.value = edges.value.filter((ed: any) =>
     !selectedEdgeIds.has(ed.id) && !selectedIds.has(ed.source) && !selectedIds.has(ed.target))
@@ -745,6 +836,7 @@ function startBoxDrag(e: MouseEvent) {
   if (e.button !== 0) return
   e.preventDefault()
   e.stopPropagation()
+  recordHistory()
   const ids = new Set(selectedNodeIds.value)
   boxDrag = {
     startX: e.clientX,
@@ -886,6 +978,7 @@ async function onNodeClick() {
 }
 
 function onNodeDragStart(e: any) {
+  recordHistory()
   const draggedId = e.node?.id
   const selectedIds = nodes.value
     .filter((n: any) => n.selected || n.data?.boxSelected)
@@ -922,6 +1015,7 @@ function onConnect(params: any) {
   if (!params.source || !params.target || params.source === params.target) return
   if (edges.value.some((e: any) => e.source === params.source && e.target === params.target
       && (e.sourceHandle || 'out') === (params.sourceHandle || 'out'))) return
+  recordHistory()
   edges.value.push(makeEdge(
     'e-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
     params.source, params.target, params.sourceHandle || 'out', params.targetHandle || 'in'))
@@ -936,6 +1030,15 @@ function removeEdge(id: string) {
   if (edges.value.length !== before) {
     syncMergeInputs()
     markDirty()
+  }
+}
+
+/** removeEdge 的顶层入口（× 按钮）：先记录历史再删除。 */
+function onRemoveEdgeEvent(event: Event) {
+  const id = (event as CustomEvent).detail?.id
+  if (id) {
+    recordHistory()
+    removeEdge(id)
   }
 }
 
@@ -999,6 +1102,7 @@ function saveNodeConfig() {
   const node = nodes.value.find(n => n.id === draftNodeId.value)
   const def = currentDef()
   if (!node || !def) return
+  recordHistory()
   const config: any = {}
   Object.keys(draft).forEach(k => {
     if (k !== 'title') config[k] = draft[k]
@@ -1014,6 +1118,7 @@ function saveNodeConfig() {
 }
 
 function deleteNode() {
+  recordHistory()
   nodes.value = nodes.value.filter(n => n.id !== draftNodeId.value)
   edges.value = edges.value.filter(e => e.source !== draftNodeId.value && e.target !== draftNodeId.value)
   syncMergeInputs()
@@ -1023,6 +1128,7 @@ function deleteNode() {
 
 /** 在指定画布坐标添加一个节点（点击添加与拖拽添加共用）。 */
 function addNodeAt(def: any, position: { x: number; y: number }, autoPosition = true) {
+  recordHistory()
   const id = 'n-' + Date.now() + '-' + Math.floor(Math.random() * 1000)
   const config: any = {}
   ;(def.schema?.fields || []).forEach((f: any) => {
@@ -1187,11 +1293,6 @@ async function generateFlow() {
   }
 }
 
-function onRemoveEdgeEvent(event: Event) {
-  const id = (event as CustomEvent).detail?.id
-  if (id) removeEdge(id)
-}
-
 function onVisibilityChange() {
   if (document.visibilityState === 'hidden') autoSave()
 }
@@ -1289,7 +1390,7 @@ onUnmounted(() => {
             <button v-for="d in items" :key="d.type + d.subtype" class="palette-item"
                     draggable="true" :title="`点击添加，或拖到画布：${d.desc || d.title}`"
                     @click="addNode(d)" @dragstart="onPaletteDragStart($event, d)" @dragend="onPaletteDragEnd">
-              <AppIcon :name="d.icon || 'code'" :size="15" class="palette-icon"
+              <AppIcon :name="PALETTE_ICON_BY_SUBTYPE[d.subtype] || d.icon || 'code'" :size="15" class="palette-icon"
                        :style="{ color: NODE_THEME[type]?.color || '#64748b' }" />
               <span>{{ d.title }}</span>
             </button>
@@ -1317,6 +1418,8 @@ onUnmounted(() => {
           </el-tag>
         </div>
         <div class="toolbar-actions">
+          <el-button size="small" :disabled="!undoStack.length" title="撤销 (Ctrl+Z)" @click="undo">↶ 撤销</el-button>
+          <el-button size="small" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" @click="redo">↷ 重做</el-button>
           <el-button type="primary" size="small" :loading="running" @click="runFlow">运行</el-button>
           <el-button size="small" @click="saveFlow">保存</el-button>
           <el-button size="small" @click="download(`/api/v1/flows/${current?.id}/export`)">导出</el-button>
@@ -1378,7 +1481,7 @@ onUnmounted(() => {
         <span :class="dirty ? 'save-state dirty' : 'save-state'">
           {{ saving ? '保存中…' : (dirty ? '● 有未保存修改（切换流程自动保存）' : (lastSavedAt ? `✓ 已自动保存 ${lastSavedAt}` : '✓ 已是最新')) }}
         </span>
-        <span>空白处左键拖框多选 · Ctrl 拖框追加 · 蓝框内任意位置或任一选中节点可整体拖动 · 中键/右键平移画布 · 改动自动保存</span>
+        <span>Ctrl+Z 撤销 · Ctrl+Shift+Z 重做 · 空白处左键拖框多选 · Ctrl 拖框追加 · 蓝框内任意位置或任一选中节点可整体拖动 · 中键/右键平移画布 · 改动自动保存</span>
       </div>
 
       <!-- 点「运行」后日志直接出现在画布下方，可折叠 -->
@@ -1403,8 +1506,10 @@ onUnmounted(() => {
                   <el-tag size="small" :type="statusTag(n.status)">{{ n.status }}</el-tag>
                   <span class="muted">{{ n.durationMs }} ms</span>
                   <span class="muted">{{ n.nodeType }}</span>
+                  <button v-if="!n.ioData" type="button" class="io-load-btn" :disabled="n.ioLoading"
+                          @click="loadInlineIo(n)">{{ n.ioLoading ? '读取中…' : '查看输入输出' }}</button>
                 </div>
-                <div class="io-pair">
+                <div v-if="n.ioData" class="io-pair">
                   <details open><summary>输入</summary><pre>{{ prettyJson(n.inputJson) }}</pre></details>
                   <details open><summary>输出</summary><pre>{{ prettyJson(n.outputJson) }}</pre></details>
                 </div>
