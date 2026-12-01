@@ -60,19 +60,22 @@ public class JdbcExecutor implements NodeExecutor {
         String subtype = context.node() == null ? "" : context.node().subtype();
         String defaultOperation = "timeseries".equals(subtype) ? "insert" : "select";
         String operation = String.valueOf(config.getOrDefault("operation", defaultOperation));
-        // 执行前把 SQL 中的 {{ $json.xxx }} 占位符替换为第一行输入值，支持分页拉取：
-        // 例如 WHERE updated_at > {{ $json.lastTs }} LIMIT {{ $json.pageSize }}
-        Map<String, Object> bindings = input == null || input.isEmpty() ? Map.of() : input.get(0);
-        String sql = renderSql(buildSql(operation, config, input), bindings);
         String connectionId = String.valueOf(
                 config.getOrDefault("connection", config.getOrDefault("datasource", "")));
 
         DataSource source = connectionId.isBlank() ? null : meta.source(connectionId);
+        Map<String, Object> conn = source == null ? Map.of() : sources.connectionFields(connectionId);
+        String jdbcUrl = String.valueOf(conn.getOrDefault("jdbcUrl", ""));
+        // 分页语法由数据源类型决定：MySQL/PostgreSQL 用 LIMIT/OFFSET，
+        // Oracle/SQL Server 用 OFFSET/FETCH，未知类型保持 LIMIT/OFFSET 兼容旧行为。
+        String dialect = dialect(subtype, source == null ? "" : source.protocol(), jdbcUrl);
+
+        // 执行前把 SQL 中的 {{ $json.xxx }} 占位符替换为第一行输入值，支持分页拉取。
+        Map<String, Object> bindings = input == null || input.isEmpty() ? Map.of() : input.get(0);
+        String sql = renderSql(buildSql(operation, config, input, dialect), bindings);
         if (source == null) {
             return simulated(context, operation, sql, "未绑定可用的数据源");
         }
-        Map<String, Object> conn = sources.connectionFields(connectionId);
-        String jdbcUrl = String.valueOf(conn.getOrDefault("jdbcUrl", ""));
         if (jdbcUrl.isBlank()) {
             return simulated(context, operation, sql, "数据源未配置 jdbcUrl");
         }
@@ -168,16 +171,16 @@ public class JdbcExecutor implements NodeExecutor {
         }
         if (!"insert".equalsIgnoreCase(operation)) {
             // update / delete 通常是全表或条件操作，保持单条由 SQL 自身的 WHERE 控制
-            return List.of(buildSql(operation, config, input));
+            return List.of(buildSql(operation, config, input, "standard"));
         }
         Map<String, Object> fixed = asMap(config.get("values"));
         if (fixed != null && !fixed.isEmpty()) {
-            return List.of(buildSql(operation, config, input));
+            return List.of(buildSql(operation, config, input, "standard"));
         }
         int batchSize = batchSize(config);
         int total = input == null ? 0 : input.size();
         if (total == 0) {
-            return List.of(buildSql(operation, config, input));
+            return List.of(buildSql(operation, config, input, "standard"));
         }
         List<String> list = new ArrayList<>();
         for (int from = 0; from < total; from += batchSize) {
@@ -228,7 +231,7 @@ public class JdbcExecutor implements NodeExecutor {
      * @param operation select / insert / update / delete / execute
      */
     private String buildSql(String operation, Map<String, Object> config,
-                            List<Map<String, Object>> input) {
+                            List<Map<String, Object>> input, String dialect) {
         String table = String.valueOf(config.getOrDefault("table", "plant.events"));
         String columns = String.valueOf(config.getOrDefault("columns", "*"));
         String where = String.valueOf(config.getOrDefault("where", "1=1"));
@@ -240,16 +243,41 @@ public class JdbcExecutor implements NodeExecutor {
             case "update" -> "UPDATE " + table + " SET " + valuesToSet(config.get("values"))
                     + " WHERE " + where;
             case "delete" -> "DELETE FROM " + table + " WHERE " + where;
-            case "execute" -> withPaging(String.valueOf(config.getOrDefault("sql", "SELECT 1")), config);
-            default -> withPaging("SELECT " + columns + " FROM " + table + " WHERE " + where, config);
+            case "execute" -> pagedSql(String.valueOf(config.getOrDefault("sql", "SELECT 1")),
+                    dialect, config);
+            default -> pagedSql("SELECT " + columns + " FROM " + table + " WHERE " + where,
+                    dialect, config);
         };
     }
 
     /**
-     * 分页读取模式下，查询类 SQL 自动带上 LIMIT/OFFSET，参数由 loop 节点每轮注入。
-     * 用户已在 SQL 里写了 LIMIT（含占位符）时不重复追加。
+     * 从节点子类型、数据源协议或 JDBC URL 推断 SQL 方言。
+     * 优先看显式协议名，避免 JDBC URL 写法差异导致误判。
      */
-    private String withPaging(String sql, Map<String, Object> config) {
+    private static String dialect(String subtype, String protocol, String jdbcUrl) {
+        String text = ((subtype == null ? "" : subtype) + " "
+                + (protocol == null ? "" : protocol) + " "
+                + (jdbcUrl == null ? "" : jdbcUrl)).toLowerCase();
+        if (text.contains("oracle")) {
+            return "oracle";
+        }
+        if (text.contains("sqlserver") || text.contains("sql server") || text.contains("mssql")) {
+            return "sqlserver";
+        }
+        if (text.contains("postgres")) {
+            return "postgres";
+        }
+        if (text.contains("mysql") || text.contains("mariadb")) {
+            return "mysql";
+        }
+        return "standard";
+    }
+
+    /**
+     * 分页读取模式下按数据源方言追加分页语法。pageSize/pageOffset 由循环节点每轮注入。
+     * 用户已经写了分页语句（LIMIT、OFFSET/FETCH、ROW_NUMBER）时不再重复追加。
+     */
+    static String pagedSql(String sql, String dialect, Map<String, Object> config) {
         if (!Boolean.parseBoolean(String.valueOf(config.getOrDefault("paged", false)))) {
             return sql;
         }
@@ -257,10 +285,31 @@ public class JdbcExecutor implements NodeExecutor {
         while (base.endsWith(";")) {
             base = base.substring(0, base.length() - 1).stripTrailing();
         }
-        if (base.toLowerCase().contains(" limit ")) {
+        if (hasPaging(base)) {
             return base;
         }
-        return base + " LIMIT {{ $json.pageSize }} OFFSET {{ $json.pageOffset }}";
+        String offset = " OFFSET {{ $json.pageOffset }} ROWS FETCH NEXT {{ $json.pageSize }} ROWS ONLY";
+        return switch (dialect == null ? "standard" : dialect) {
+            case "oracle" -> base + (hasOrderBy(base) ? "" : " ORDER BY 1") + offset;
+            case "sqlserver" -> base + (hasOrderBy(base) ? "" : " ORDER BY (SELECT 0)") + offset;
+            default -> base + " LIMIT {{ $json.pageSize }} OFFSET {{ $json.pageOffset }}";
+        };
+    }
+
+    /** 判断 SQL 是否已经包含分页写法，避免二次追加。 */
+    private static boolean hasPaging(String sql) {
+        String lower = sql.toLowerCase().replaceAll("\\s+", " ");
+        return lower.contains(" limit ")
+                || lower.contains(" fetch next ")
+                || lower.contains(" fetch first ")
+                || lower.contains("row_number()")
+                || lower.contains("rownumber()")
+                || (lower.contains(" offset ") && (lower.contains(" rows ") || lower.contains(" fetch ")));
+    }
+
+    /** Oracle/SQL Server 的 OFFSET/FETCH 需要 ORDER BY；缺失时补一个占位排序保证语法合法。 */
+    private static boolean hasOrderBy(String sql) {
+        return java.util.regex.Pattern.compile("(?i)\\border\\s+by\\b").matcher(sql).find();
     }
 
     /**

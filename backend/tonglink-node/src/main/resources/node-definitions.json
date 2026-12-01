@@ -738,7 +738,7 @@
           "label": "分页读取",
           "type": "boolean",
           "default": false,
-          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；平台按数据源自动生成分页语法：MySQL/PostgreSQL 用 LIMIT/OFFSET，Oracle/SQL Server 用 OFFSET/FETCH，已写分页的 SQL 不会重复追加。",
           "showWhen": {
             "key": "operation",
             "in": [
@@ -895,7 +895,7 @@
           "label": "分页读取",
           "type": "boolean",
           "default": false,
-          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；平台按数据源自动生成分页语法：MySQL/PostgreSQL 用 LIMIT/OFFSET，Oracle/SQL Server 用 OFFSET/FETCH，已写分页的 SQL 不会重复追加。",
           "showWhen": {
             "key": "operation",
             "in": [
@@ -1052,7 +1052,7 @@
           "label": "分页读取",
           "type": "boolean",
           "default": false,
-          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；平台按数据源自动生成分页语法：MySQL/PostgreSQL 用 LIMIT/OFFSET，Oracle/SQL Server 用 OFFSET/FETCH，已写分页的 SQL 不会重复追加。",
           "showWhen": {
             "key": "operation",
             "in": [
@@ -1209,7 +1209,7 @@
           "label": "分页读取",
           "type": "boolean",
           "default": false,
-          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；平台按数据源自动生成分页语法：MySQL/PostgreSQL 用 LIMIT/OFFSET，Oracle/SQL Server 用 OFFSET/FETCH，已写分页的 SQL 不会重复追加。",
           "showWhen": {
             "key": "operation",
             "in": [
@@ -1326,7 +1326,7 @@
           "label": "分页读取",
           "type": "boolean",
           "default": false,
-          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；未写 LIMIT 时自动追加（MySQL/PostgreSQL）。Oracle/SQL Server 请在自定义 SQL 中写原生分页。",
+          "hint": "开启后由循环分批节点每轮传入 pageSize/pageOffset，查询按批读取；平台按数据源自动生成分页语法：MySQL/PostgreSQL 用 LIMIT/OFFSET，Oracle/SQL Server 用 OFFSET/FETCH，已写分页的 SQL 不会重复追加。",
           "showWhen": {
             "key": "operation",
             "in": [

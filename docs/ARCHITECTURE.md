@@ -538,8 +538,9 @@ sequenceDiagram
 - **分页读取模式**：loop 节点的「分批方式」选 `paged` 时，不再一次性收完上游数据再切批，而是
   每轮向循环体内的数据库查询节点注入 `pageSize` / `pageOffset`，由 SQL 的 `LIMIT/OFFSET`
   只读一批；引擎按该查询节点本轮实际返回的行数推进 offset，返回少于一批即结束。进度仍只存在
-  执行实例运行状态里，不在目标库建位点表。未写 LIMIT 的查询会自动追加（MySQL/PostgreSQL）；
-  Oracle/SQL Server 在自定义 SQL 里写原生分页即可复用占位符。
+  执行实例运行状态里，不在目标库建位点表。分页语法按数据源自动生成：MySQL/PostgreSQL 追加
+  `LIMIT/OFFSET`，Oracle/SQL Server 追加 `OFFSET/FETCH`（缺少 `ORDER BY` 时补占位排序）；
+  已写分页的 SQL 不会重复追加。
 
 > 位点与进度保存在执行实例的运行状态中，不需要在目标库新建同步状态表。存量数据导入推荐
 > 「循环分批（分页读取）→ 数据库查询 → 数据库批量写入（UPSERT）」，不要先把全量数据读入内存；
