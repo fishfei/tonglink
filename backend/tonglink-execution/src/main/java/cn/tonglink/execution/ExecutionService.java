@@ -4,6 +4,8 @@
  */
 package cn.tonglink.execution;
 
+import cn.tonglink.common.ApiException;
+import cn.tonglink.common.Codes;
 import cn.tonglink.common.IdUtil;
 import cn.tonglink.common.JsonUtil;
 import cn.tonglink.connector.NodeExecutor;
@@ -28,10 +30,13 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import jakarta.annotation.PostConstruct;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -126,12 +131,23 @@ public class ExecutionService {
      * @return 已落库的 PENDING 记录
      */
     public Execution submit(String flowId, String triggerType, String idempotencyKey) {
-        return submit(flowId, triggerType, idempotencyKey, List.of());
+        return submit(flowId, triggerType, idempotencyKey, List.of(), null);
     }
 
     /** 提交一次带初始数据的执行，供 Kafka / MQTT 等外部触发器使用。 */
     public Execution submit(String flowId, String triggerType, String idempotencyKey,
                             List<Map<String, Object>> input) {
+        return submit(flowId, triggerType, idempotencyKey, input, null);
+    }
+
+    /**
+     * 提交一次执行，可用 {@code graphOverride} 指定本次实际运行的图快照。
+     *
+     * <p>单节点测试传入完整画布图，执行范围由 {@code idempotencyKey} 里的目标节点推导，
+     * 这样日志能画出整张流程图，同时只运行选中节点对应的子图。</p>
+     */
+    public Execution submit(String flowId, String triggerType, String idempotencyKey,
+                            List<Map<String, Object>> input, String graphOverride) {
         Flow flow = flowService.get(flowId);
         String id = IdUtil.prefix("EXEC");
         String now = now();
@@ -143,7 +159,8 @@ public class ExecutionService {
         boolean manualRun = "manual".equals(triggerType);
         boolean usePublished = !manualRun && "active".equals(flow.status())
                 && flow.publishedGraphJson() != null && !flow.publishedGraphJson().isBlank();
-        executions.saveGraph(id, usePublished ? flow.publishedGraphJson() : flow.graphJson());
+        executions.saveGraph(id, graphOverride != null ? graphOverride
+                : (usePublished ? flow.publishedGraphJson() : flow.graphJson()));
         if (input != null && !input.isEmpty()) {
             executions.saveInput(id, JsonUtil.stringify(input));
         }
@@ -160,6 +177,75 @@ public class ExecutionService {
         writeLog(id, null, "INFO", "执行已入队，流程：" + flowName);
         bus.publish(id, "queued", Map.of("flowName", flowName));
         return e;
+    }
+
+    /** 从节点发起执行时，目标节点写在幂等键里；执行时据此推导子图范围。 */
+    private static final String NODE_TEST_PREFIX = "node-test:";
+
+    /** 从节点发起的执行对外仍算手动执行，内部靠幂等键前缀识别，日志里不再多出一种触发类型。 */
+    private static boolean isNodeTest(Execution execution) {
+        String key = execution.idempotencyKey();
+        return key != null && key.startsWith(NODE_TEST_PREFIX);
+    }
+
+    /**
+     * 从画布上选中的节点发起一次执行。
+     *
+     * <p>参考主流工作流平台的调试方式：触发节点跑自己和所有下游；普通节点跑全部上游和自己。
+     * 图快照保存完整画布，执行时再按目标节点过滤节点序列，日志页因此能展示整张流程图。
+     * 目标节点放在幂等键里随执行记录落库，延时断点恢复后也能还原同一次范围。</p>
+     *
+     * @param flowId    流程 ID
+     * @param nodeId    选中的节点 ID
+     * @param graphJson 当前画布图（草稿配置也生效）
+     * @param input     测试输入行，可为空
+     * @return 已入队的执行记录
+     */
+    public Execution submitNode(String flowId, String nodeId, String graphJson,
+                                List<Map<String, Object>> input) {
+        FlowGraph graph;
+        try {
+            graph = JsonUtil.parse(graphJson, FlowGraph.class);
+        } catch (RuntimeException e) {
+            throw new ApiException(Codes.VALIDATION, "流程图 JSON 不合法：" + e.getMessage());
+        }
+        if (graph == null || graph.nodes() == null) {
+            throw new ApiException(Codes.VALIDATION, "流程图缺少节点");
+        }
+        graph.nodes().stream()
+                .filter(n -> n != null && nodeId.equals(n.id()))
+                .findFirst()
+                .orElseThrow(() -> new ApiException(Codes.NOT_FOUND, "节点不存在：" + nodeId));
+        return submit(flowId, "manual", NODE_TEST_PREFIX + nodeId,
+                input == null ? List.of() : input, graphJson);
+    }
+
+    /**
+     * 计算单节点执行的节点范围：触发节点向下游扩散，其他节点向上游扩散。
+     * 循环回边同样参与扩散，保证选中的节点位于循环体时整段循环都会跑。
+     */
+    private static Set<String> nodeTestScope(FlowGraph graph, String targetId) {
+        GraphNode target = graph.nodes().stream()
+                .filter(n -> n != null && targetId.equals(n.id()))
+                .findFirst().orElse(null);
+        boolean downstream = target != null && "trigger".equals(target.type());
+        Map<String, List<String>> adjacent = new HashMap<>();
+        for (GraphEdge edge : graph.connections()) {
+            if (edge == null || edge.source() == null || edge.target() == null) continue;
+            String from = downstream ? edge.source() : edge.target();
+            String to = downstream ? edge.target() : edge.source();
+            adjacent.computeIfAbsent(from, k -> new ArrayList<>()).add(to);
+        }
+        Set<String> scope = new LinkedHashSet<>();
+        Deque<String> todo = new ArrayDeque<>();
+        scope.add(targetId);
+        todo.add(targetId);
+        while (!todo.isEmpty()) {
+            for (String next : adjacent.getOrDefault(todo.poll(), List.of())) {
+                if (scope.add(next)) todo.add(next);
+            }
+        }
+        return scope;
     }
 
     /**
@@ -292,6 +378,26 @@ public class ExecutionService {
             }
             FlowGraph graph = JsonUtil.parse(graphSource, FlowGraph.class);
             List<GraphNode> ordered = flowService.topologicalOrder(graph);
+            String key = execution.idempotencyKey();
+            if (isNodeTest(execution)) {
+                String targetId = key.substring(NODE_TEST_PREFIX.length());
+                Set<String> scope = nodeTestScope(graph, targetId);
+                int total = ordered.size();
+                ordered = ordered.stream()
+                        .filter(n -> scope.contains(n.id()))
+                        .toList();
+                writeLog(executionId, null, "INFO", "从节点发起执行：只运行 " + scope.size()
+                        + " 个相关节点（完整流程 " + total + " 个节点，日志仍展示整张图）");
+                // 延时断点里存的是完整图的下标，裁剪后要按节点 ID 重新定位续跑位置
+                if (wait != null) {
+                    for (int idx = 0; idx < ordered.size(); idx++) {
+                        if (ordered.get(idx).id().equals(wait.nodeId())) {
+                            fromIndex = idx + 1;
+                            break;
+                        }
+                    }
+                }
+            }
             if (fromIndex > ordered.size()) {
                 fromIndex = ordered.size();
             }
@@ -423,7 +529,10 @@ public class ExecutionService {
             updateStatus(execution, "SUCCESS", null, records);
             writeLog(executionId, null, "INFO", "执行成功，共采集/写入 " + records + " 条");
             bus.publish(executionId, "success", Map.of("records", records));
-            updateFlowStats(flow, records);
+            // 从节点发起的调试执行不污染流程的累计运行统计
+            if (!isNodeTest(execution)) {
+                updateFlowStats(flow, records);
+            }
         } catch (Exception e) {
             String error = e.getMessage() == null ? e.toString() : e.getMessage();
             markFailed(execution, error);
@@ -494,6 +603,11 @@ public class ExecutionService {
                                String graphSource, Map<String, Object> vars) {
         long start = System.currentTimeMillis();
         List<Map<String, Object>> input = collectInput(node, incoming, outputs, handles, branches);
+        // 从节点发起执行时，若目标节点拿不到上游数据，就把请求带的测试输入喂给它，方便调试。
+        if (input.isEmpty() && isNodeTest(execution)
+                && triggerInput != null && !triggerInput.isEmpty()) {
+            input = triggerInput;
+        }
         String title = node.title() == null ? node.type() : node.title();
 
         writeLog(executionId, node.id(), "INFO", "节点开始：" + title);

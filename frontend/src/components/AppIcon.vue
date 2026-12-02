@@ -17,6 +17,7 @@ const P: Record<string, string[]> = {
   play: ['<path d="M7 4.5 19 12 7 19.5V4.5Z" stroke-linejoin="round"/>'],
   save: ['<path d="M5 3h11l3 3v15H5V3Z"/>', '<path d="M8 3v6h8V3"/>', '<rect x="8" y="14" width="8" height="4"/>'],
   plus: ['<path d="M12 5v14M5 12h14"/>'],
+  copy: ['<rect x="8" y="8" width="12" height="12" rx="2"/>', '<path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>'],
   search: ['<circle cx="10.5" cy="10.5" r="6.5"/>', '<path d="m15.5 15.5 5 5"/>'],
   edit: ['<path d="M4 20h4l11-11-4-4L4 16v4Z"/>', '<path d="m13.5 6.5 4 4"/>'],
   trash: ['<path d="M4 7h16"/>', '<path d="M9 7V4h6v3"/>', '<path d="M6 7l1 13h10l1-13"/>', '<path d="M10 11v5M14 11v5"/>'],

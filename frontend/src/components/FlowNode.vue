@@ -9,8 +9,10 @@
 import { computed } from 'vue'
 import { Handle, Position } from '@vue-flow/core'
 import NodeIcon from './NodeIcon.vue'
+import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{
+  id: string
   data: {
     title: string
     subtype: string
@@ -23,6 +25,7 @@ const props = defineProps<{
     runStatus?: string
     boxSelected?: boolean
     inputCount?: number
+    readonly?: boolean
   }
   selected?: boolean
 }>()
@@ -61,6 +64,11 @@ const mergeInputs = computed<number[]>(() => {
 function mergeTop(index: number, total: number) {
   return `${((index + 1) * 100) / (total + 1)}%`
 }
+
+/** 工具栏动作通过全局事件交给编排页（VueFlow 内部渲染节点组件，emit 不会直达页面）。 */
+function fire(action: 'run' | 'duplicate' | 'delete') {
+  window.dispatchEvent(new CustomEvent('dflow:node-action', { detail: { action, id: props.id } }))
+}
 </script>
 
 <template>
@@ -70,6 +78,19 @@ function mergeTop(index: number, total: number) {
     :style="{ '--accent': accent, '--soft': soft }"
     :title="`${data.title}${data.summary ? ' · ' + data.summary : ''}（双击配置）`"
   >
+    <!-- 悬浮/选中时显出的快捷工具栏：执行、复制、删除；日志页只读不显示 -->
+    <div v-if="!data.readonly" class="dflow-node-toolbar nodrag nopan"
+         @mousedown.stop @dblclick.stop>
+      <button class="tool-btn run" title="从这里执行：触发节点连带下游，其他节点连带上游" @click.stop="fire('run')">
+        <AppIcon name="play" :size="12" />
+      </button>
+      <button class="tool-btn" title="复制一个独立节点（不带连线）" @click.stop="fire('duplicate')">
+        <AppIcon name="copy" :size="12" />
+      </button>
+      <button class="tool-btn danger" title="删除这个节点" @click.stop="fire('delete')">
+        <AppIcon name="trash" :size="12" />
+      </button>
+    </div>
     <div class="dflow-node">
       <!-- 触发器没有输入连接点；合并节点按上游数量给出多个输入端口；其余节点左进右出 -->
       <template v-if="isMerge">
@@ -107,6 +128,7 @@ function mergeTop(index: number, total: number) {
 .dflow-node-wrap {
   --accent: #475569;
   --soft: #f1f5f9;
+  position: relative;
   width: 48px;
   display: flex;
   flex-direction: column;
@@ -114,6 +136,48 @@ function mergeTop(index: number, total: number) {
   gap: 4px;
   user-select: none;
 }
+/* 悬浮/选中时浮在节点上方的快捷操作条：无底色、无边框，紧凑排列 */
+.dflow-node-toolbar {
+  position: absolute;
+  top: -23px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  opacity: 0;
+  visibility: hidden;
+  z-index: 12;
+  pointer-events: none;
+  transition: opacity .12s ease;
+}
+.dflow-node-wrap:hover .dflow-node-toolbar,
+.dflow-node-wrap.is-selected .dflow-node-toolbar {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: all;
+}
+.tool-btn {
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #64748b;
+  cursor: pointer;
+  transition: color .12s ease;
+}
+.tool-btn:hover { color: #0f172a; }
+.tool-btn.run:hover { color: #059669; }
+.tool-btn.danger:hover { color: #dc2626; }
 .dflow-node {
   position: relative;
   width: 48px;

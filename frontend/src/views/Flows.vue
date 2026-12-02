@@ -22,7 +22,9 @@ import { filterDatasources } from '../utils/graph'
 /**
  * 流程编排页：项目过滤 + DAG 画布 + Schema 驱动属性面板 + 节点安装。
  * 交互约定：
- * - 单击节点拖动，双击节点配置属性；
+ * - 节点悬浮/选中后上方出现执行 / 复制 / 删除快捷工具栏；双击节点配置属性；
+ * - 点执行直接从该节点跑：触发节点连带下游，其他节点连带上游，日志仍展示整张图；
+ * - 复制出的节点不带连线，改完配置可单独测试；
  * - 节点库支持「点击添加」与「拖拽入画布」两种方式；
  * - 节点 type/subtype 存进 node.data 元数据，避免从 label 反查导致配置丢失。
  */
@@ -44,6 +46,8 @@ let aiTimer: number | undefined
 const fileInput = ref<HTMLInputElement>()
 const localNodeInput = ref<HTMLInputElement>()
 const running = ref(false)
+
+// ---- 节点快捷操作：从这里执行 / 复制 / 删除，执行直接开始不弹窗 ----
 
 // ---- 集成执行日志 ----
 const activeExecution = ref<any>(null)
@@ -158,6 +162,8 @@ const flowRef = ref<any>(null)
 let selecting = false
 let selectStart: { x: number; y: number } | null = null
 let selectAdditive = false
+// 蓝色多选外框只在用户真正拖出选框后出现；单纯点选节点不应被当成框选
+const boxSelectionActive = ref(false)
 
 // 流程名称双击重命名
 const renaming = ref(false)
@@ -364,7 +370,8 @@ function decoratedEdges(list: any[], statuses: Map<string, string>, readonly = f
   return list.map(e => {
     const sourceStatus = statuses.get(e.source)
     const targetStatus = statuses.get(e.target)
-    const success = sourceStatus === 'SUCCESS' && (targetStatus === undefined || targetStatus === 'SUCCESS')
+    // 目标未执行（状态为空，例如从中间节点发起执行时被跳过的下游）不能显示绿色箭头
+    const success = sourceStatus === 'SUCCESS' && targetStatus === 'SUCCESS'
     return {
       ...e,
       data: { ...(e.data || {}), deletable: !readonly },
@@ -557,32 +564,36 @@ async function refreshActiveExecution() {
   return execution.status === 'SUCCESS' || execution.status === 'FAILED'
 }
 
+/** 打开内联日志并轮询执行状态，整流程运行与单节点测试共用。 */
+function watchExecution(result: any, label: string) {
+  activeExecution.value = result
+  execNodes.value = []
+  execLogs.value = []
+  ElMessage.success(label + '：' + result.id)
+  inlineLogOpen.value = true
+  inlineLogTab.value = 'io'
+  mainTab.value = 'editor'
+  if (execPollTimer) window.clearInterval(execPollTimer)
+  execPollTimer = window.setInterval(async () => {
+    try {
+      if (await refreshActiveExecution()) {
+        window.clearInterval(execPollTimer)
+        execPollTimer = undefined
+        ElMessage.success(activeExecution.value.status === 'SUCCESS' ? '执行成功' : '执行失败，请查看下方日志')
+      }
+    } catch {
+      // 网络抖动时保留弹窗，下一轮继续轮询
+    }
+  }, 1000)
+}
+
 async function runFlow() {
   if (!current.value) return
   // 先落库，确保执行的是画布上刚改过的图
   if (dirty.value && !await saveFlow(true)) return
   running.value = true
-  inlineLogOpen.value = true
-  inlineLogTab.value = 'io'
-  mainTab.value = 'editor'
   try {
-    const result: any = await api.runFlow(current.value.id)
-    activeExecution.value = result
-    execNodes.value = []
-    execLogs.value = []
-    ElMessage.success('已触发执行：' + result.id)
-    if (execPollTimer) window.clearInterval(execPollTimer)
-    execPollTimer = window.setInterval(async () => {
-      try {
-        if (await refreshActiveExecution()) {
-          window.clearInterval(execPollTimer)
-          execPollTimer = undefined
-          ElMessage.success(activeExecution.value.status === 'SUCCESS' ? '执行成功' : '执行失败，请查看下方日志')
-        }
-      } catch {
-        // 网络抖动时保留弹窗，下一轮继续轮询
-      }
-    }, 1000)
+    watchExecution(await api.runFlow(current.value.id), '已触发执行')
   } finally {
     running.value = false
   }
@@ -762,6 +773,7 @@ function onSelectUp() {
     if (!selectAdditive) clearNodeSelection()
     return
   }
+  boxSelectionActive.value = true
   const box = viewportRef.value.getBoundingClientRect()
   const a = screenToFlowCoordinate({ x: box.left + rect.left, y: box.top + rect.top })
   const b = screenToFlowCoordinate({
@@ -803,7 +815,7 @@ const selectedNodeIds = computed(() => nodes.value
 
 /** 根据选中节点的画布坐标 + 当前缩放，算出覆盖它们的屏幕矩形（相对画布容器）。 */
 const selectionBox = computed(() => {
-  if (selectedNodeIds.value.length < 2) return null
+  if (!boxSelectionActive.value || selectedNodeIds.value.length < 2) return null
   const ids = new Set(selectedNodeIds.value)
   const picked = nodes.value.filter((n: any) => ids.has(n.id))
   if (picked.length < 2) return null
@@ -823,6 +835,7 @@ const selectionBox = computed(() => {
 })
 
 function clearNodeSelection() {
+  boxSelectionActive.value = false
   nodes.value = nodes.value.map((n: any) => ({
     ...n, selected: false, data: { ...n.data, boxSelected: false }
   }))
@@ -964,8 +977,29 @@ let dragSync: {
   origin: { x: number; y: number }
 } | null = null
 
-/** Ctrl 点选后同步自定义高亮标记，保证多选反馈与框选一致。 */
-async function onNodeClick() {
+/**
+ * 点节点就是单选：清掉其它节点的选中态和蓝色多选外框，不进入框选流程。
+ * 只有按住 Ctrl/Meta 点击才追加多选，此时同步 VueFlow 内部的选中标记。
+ */
+async function onNodeClick(payload: any) {
+  const mouse: MouseEvent | undefined = payload?.event
+  const additive = !!(mouse?.ctrlKey || mouse?.metaKey)
+  const clickedId: string | undefined = payload?.node?.id
+  if (!additive) {
+    boxSelectionActive.value = false
+    const vf: any = flowRef.value
+    if (vf && typeof vf.removeSelectedNodes === 'function' && clickedId) {
+      const others = nodes.value.filter((n: any) => n.selected && n.id !== clickedId)
+      if (others.length) vf.removeSelectedNodes(others)
+    }
+    nodes.value = nodes.value.map((n: any) => ({
+      ...n,
+      selected: n.id === clickedId,
+      data: { ...n.data, boxSelected: n.id === clickedId }
+    }))
+    edges.value = edges.value.map((e: any) => ({ ...e, selected: false }))
+    return
+  }
   await nextTick()
   const vf: any = flowRef.value
   const gn: any = vf?.getNodes
@@ -1124,6 +1158,59 @@ function deleteNode() {
   syncMergeInputs()
   drawer.value = false
   markDirty()
+}
+
+/** 节点工具栏动作：从全局事件里取节点 ID，避免 VueFlow 内部组件 emit 不透传。 */
+function onNodeAction(event: Event) {
+  const detail = (event as CustomEvent).detail || {}
+  if (!detail.id) return
+  if (detail.action === 'run') runNodeFromToolbar(detail.id)
+  else if (detail.action === 'duplicate') duplicateNode(detail.id)
+  else if (detail.action === 'delete') removeNodeById(detail.id)
+}
+
+/** 复制出一个独立节点：保留配置、不带连线，方便单改配置后单独测试。 */
+function duplicateNode(id: string) {
+  const source = nodes.value.find((n: any) => n.id === id)
+  if (!source) return
+  recordHistory()
+  const clone = JSON.parse(JSON.stringify(source))
+  clone.id = 'n-' + Date.now() + '-' + Math.floor(Math.random() * 1000)
+  clone.position = findFreePosition({ x: source.position.x + 150, y: source.position.y + 20 })
+  clone.selected = false
+  clone.data = { ...clone.data, title: `${source.data.title || '节点'} 副本`, boxSelected: false, runStatus: undefined }
+  nodes.value.push(clone)
+  markDirty()
+  ElMessage.success(`已复制「${source.data.title}」，可单独修改配置并执行`)
+}
+
+/** 工具栏删除：与属性面板里的删除按钮走同一套清理逻辑。 */
+function removeNodeById(id: string) {
+  recordHistory()
+  nodes.value = nodes.value.filter((n: any) => n.id !== id)
+  edges.value = edges.value.filter((e: any) => e.source !== id && e.target !== id)
+  if (draftNodeId.value === id) drawer.value = false
+  syncMergeInputs()
+  markDirty()
+}
+
+/** 从工具栏直接执行：触发节点连带下游，其他节点连带上游；不弹窗、不打断编辑。 */
+async function runNodeFromToolbar(id: string) {
+  const node = nodes.value.find((n: any) => n.id === id)
+  if (!node || !current.value || running.value) return
+  // 脱离循环单独跑分页查询节点时没有循环注入分页参数，补一组默认值
+  const paged = node.data?.type === 'source' && node.data?.config?.paged === true
+  const input = paged ? [{ pageSize: 100, pageOffset: 0 }] : []
+  running.value = true
+  try {
+    // 传画布草稿图，刚改过未保存的配置也生效；后端保存完整图快照，日志能看到整张流程
+    const result: any = await api.runNode(current.value.id, id, graphPayload(), input)
+    watchExecution(result, `已从「${node.data?.title || id}」执行`)
+  } catch (e: any) {
+    notifyError('节点执行失败：' + (e.message || '未知错误'))
+  } finally {
+    running.value = false
+  }
 }
 
 /** 在指定画布坐标添加一个节点（点击添加与拖拽添加共用）。 */
@@ -1301,6 +1388,7 @@ function onPageHide() { autoSave() }
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('dflow:remove-edge', onRemoveEdgeEvent)
+  window.addEventListener('dflow:node-action', onNodeAction)
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pagehide', onPageHide)
   store.loadSources()
@@ -1325,6 +1413,7 @@ onBeforeRouteLeave(async () => {
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('dflow:remove-edge', onRemoveEdgeEvent)
+  window.removeEventListener('dflow:node-action', onNodeAction)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('mousemove', onSelectMove)

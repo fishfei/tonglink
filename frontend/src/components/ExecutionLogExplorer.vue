@@ -5,7 +5,7 @@
  * - 不传时展示流程下拉，可查询所有流程，用于独立日志菜单；
  * - 左侧服务端分页记录列表 + 右侧只读流程图/节点输入输出/运行日志/AI 诊断。
  */
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { VueFlow, MarkerType } from '@vue-flow/core'
 import { Background } from '@vue-flow/background'
@@ -39,6 +39,9 @@ const logTotal = ref(0)
 const ioLoading = ref<Set<string>>(new Set())
 const diagramNodes = ref<any[]>([])
 const diagramEdges = ref<any[]>([])
+// 每次切换执行记录都重建只读流程图，保证 fit-view-on-init 按新图重新缩放居中
+const diagramKey = computed(() =>
+  `${selected.value?.id || 'none'}:${diagramNodes.value.map(n => n.id).join(',')}`)
 const loading = ref(false)
 // 漏斗式过滤：漏斗按钮 + 弹出过滤面板
 const filterVisible = ref(false)
@@ -99,7 +102,8 @@ function toVueNode(n: any) {
       nodeVersion: n.nodeVersion || '1',
       config: n.config || {},
       accent: theme.color,
-      soft: theme.soft
+      soft: theme.soft,
+      readonly: true
     }
   }
 }
@@ -127,7 +131,8 @@ function decoratedEdges(rows: any[], statuses: Map<string, string>) {
   return rows.map(e => {
     const from = statuses.get(e.source)
     const to = statuses.get(e.target)
-    const success = from === 'SUCCESS' && (to === undefined || to === 'SUCCESS')
+    // 只给两端都成功执行的连线着色；未执行的下游保持灰色
+    const success = from === 'SUCCESS' && to === 'SUCCESS'
     return {
       ...e,
       data: { ...(e.data || {}), deletable: false },
@@ -258,7 +263,6 @@ async function loadNodeIo(node: any) {
 }
 
 async function select(row: any) {
-  selected.value = row
   diagnosis.value = null
   nodes.value = []
   lines.value = []
@@ -293,6 +297,9 @@ async function select(row: any) {
     diagramNodes.value = []
     diagramEdges.value = []
   }
+  // 图数据就绪后再切换选中项：配合 VueFlow 的 key 强制重建并重新 fitView，
+  // 避免复用实例时沿用上一张图的缩放/平移，导致旧执行看起来"没有流程图"。
+  selected.value = row
 }
 
 async function diagnose() {
@@ -399,7 +406,7 @@ defineExpose({ refresh: load })
             <el-button size="small" type="primary" plain :loading="diagLoading" @click="diagnose">AI 诊断</el-button>
           </div>
           <div class="log-diagram">
-            <VueFlow v-if="diagramNodes.length" id="log-flow" v-model:nodes="diagramNodes" v-model:edges="diagramEdges"
+            <VueFlow v-if="diagramNodes.length" :key="diagramKey" id="log-flow" v-model:nodes="diagramNodes" v-model:edges="diagramEdges"
                      :node-types="nodeTypes" :edge-types="edgeTypes"
                      :nodes-draggable="false" :nodes-connectable="false" :elements-selectable="false"
                      :pan-on-drag="true" fit-view-on-init :min-zoom="0.2" :max-zoom="1.5">

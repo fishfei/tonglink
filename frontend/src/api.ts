@@ -94,6 +94,9 @@ export const api = {
   publishFlow: (id: string) => request.post(`/flows/${id}/publish`),
   unpublishFlow: (id: string) => request.post(`/flows/${id}/unpublish`),
   runFlow: (id: string) => request.post(`/flows/${id}/run`, {}),
+  // 单节点测试：提交画布草稿图与测试输入，后端只跑指定节点
+  runNode: (id: string, nodeId: string, graph: any, input: any[] = []) =>
+    request.post(`/flows/${id}/nodes/${nodeId}/run`, { graph, input }),
   flowVersions: (id: string) => request.get(`/flows/${id}/versions`),
 
   nodeDefinitions: () => request.get('/nodes/definitions'),

@@ -6,6 +6,7 @@ package cn.tonglink.execution;
 
 import cn.tonglink.common.ApiException;
 import cn.tonglink.common.Codes;
+import cn.tonglink.common.JsonUtil;
 import cn.tonglink.common.Result;
 import cn.tonglink.model.entity.Execution;
 import cn.tonglink.model.entity.ExecutionLog;
@@ -16,6 +17,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import com.fasterxml.jackson.core.type.TypeReference;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -56,6 +58,29 @@ public class ExecutionController {
         return Result.ok(service.submit(id, trigger, key));
     }
 
+    /**
+     * 从画布上选中的节点发起执行。
+     *
+     * <p>请求体：{@code {graph: {...}, input: [...]}}。graph 直接取画布当前草稿，
+     * 因此刚改过但尚未保存的配置也能立即生效；input 是可选的测试输入行。
+     * 执行范围由后端按节点类型推导：触发节点连带下游，其他节点连带上游。</p>
+     */
+    @PostMapping("/api/v1/flows/{id}/nodes/{nodeId}/run")
+    public Result<Execution> runNode(@PathVariable String id,
+                                     @PathVariable String nodeId,
+                                     @RequestBody(required = false) Map<String, Object> body) {
+        Map<String, Object> req = body == null ? Map.of() : body;
+        Object graph = req.get("graph");
+        if (graph == null) {
+            throw new ApiException(Codes.VALIDATION, "缺少流程图 graph");
+        }
+        Object input = req.get("input");
+        List<Map<String, Object>> rows = input == null ? List.of()
+                : JsonUtil.parse(JsonUtil.stringify(input),
+                        new TypeReference<List<Map<String, Object>>>() { });
+        return Result.ok(service.submitNode(id, nodeId, JsonUtil.stringify(graph), rows));
+    }
+
     /** 执行列表，支持按流程与状态过滤。 */
     @GetMapping("/api/v1/executions")
     public Result<List<Execution>> list(@RequestParam(required = false) String flowId,
@@ -94,11 +119,16 @@ public class ExecutionController {
             item.put("records", e.records());
             item.put("errorSummary", e.errorSummary());
             item.put("tags", repo.tags(e.id()));
-            // 优先本次执行的图快照；老记录没有快照时按版本号取当时冻结的发布图，
-            // 保证历史流程图不随草稿或新发布版本变化。
+            // 优先本次执行的图快照；老记录没有快照时按版本号取当时冻结的发布图。
             String graph = repo.graph(e.id());
             if ((graph == null || graph.isBlank()) && e.flowVersion() > 0) {
                 graph = flows.versionGraph(e.flowId(), e.flowVersion());
+            }
+            // 更早的记录既没有快照也没有版本图，退到流程当前图，至少让流程图能展示；
+            // 有快照/版本图时绝不走这一步，避免历史图随编排变化。
+            if (graph == null || graph.isBlank()) {
+                var flow = flows.flow(e.flowId());
+                if (flow != null) graph = flow.graphJson();
             }
             item.put("graphJson", graph);
             items.add(item);
