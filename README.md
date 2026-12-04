@@ -27,6 +27,10 @@
 |:---:|:---:|
 | ![AI助手](docs/screenshots/07-ai-assistant.png) | ![变量管理](docs/screenshots/05-variables.png) |
 
+| AI 模型配置（DeepSeek / 智谱 / 千问 / 混元） | AI 失败诊断 |
+|:---:|:---:|
+| ![AI模型配置](docs/screenshots/10-ai-settings.png) | ![AI失败诊断](docs/screenshots/09-ai-diagnosis.png) |
+
 ## 功能特性
 
 - **可视化流程编排**：基于 `@vue-flow/core` 的 DAG 画布，支持节点拖拽、框选多选、连线、平移缩放；定时 / 手动触发。
