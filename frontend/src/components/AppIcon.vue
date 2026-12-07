@@ -62,7 +62,9 @@ const P: Record<string, string[]> = {
   webhook: ['<path d="M9 7a3 3 0 1 1 4.5 2.6L16 17"/>', '<circle cx="6.5" cy="17" r="3"/>', '<circle cx="17.5" cy="17" r="3"/>'],
   gauge: ['<path d="M4 18a9 9 0 1 1 16 0"/>', '<path d="m12 14 4-5"/>', '<circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none"/>'],
   table: ['<rect x="3" y="4" width="18" height="16" rx="2"/>', '<path d="M3 9h18M3 14.5h18M9 9v11M15 9v11"/>'],
-  hand: ['<path d="M9 12V6.2a1.6 1.6 0 0 1 3.2 0V11"/>', '<path d="M12.2 11V4.8a1.6 1.6 0 0 1 3.2 0V11"/>', '<path d="M15.4 11V7.2a1.6 1.6 0 0 1 3.2 0v6.2a6.6 6.6 0 0 1-6.6 6.6h-.7A6 6 0 0 1 5.9 16L3.8 13a1.6 1.6 0 0 1 2.5-2L9 13.8"/>']
+  hand: ['<path d="M9 12V6.2a1.6 1.6 0 0 1 3.2 0V11"/>', '<path d="M12.2 11V4.8a1.6 1.6 0 0 1 3.2 0V11"/>', '<path d="M15.4 11V7.2a1.6 1.6 0 0 1 3.2 0v6.2a6.6 6.6 0 0 1-6.6 6.6h-.7A6 6 0 0 1 5.9 16L3.8 13a1.6 1.6 0 0 1 2.5-2L9 13.8"/>'],
+  note: ['<path d="M5 3h14v12l-5 6H5V3Z"/>', '<path d="M19 15h-5v6"/>', '<path d="M8.5 8h7M8.5 11.5h5"/>'],
+  palette: ['<path d="M12 3a9 9 0 0 0 0 18c1.4 0 2.2-.9 2.2-2 0-1.2-.9-1.6-.9-2.6 0-.9.8-1.6 1.8-1.6H17a4 4 0 0 0 4-4C21 6.8 17 3 12 3Z"/>', '<circle cx="7.5" cy="11.5" r="1" fill="currentColor" stroke="none"/>', '<circle cx="10" cy="7.5" r="1" fill="currentColor" stroke="none"/>', '<circle cx="15" cy="7.5" r="1" fill="currentColor" stroke="none"/>', '<circle cx="7.8" cy="15.5" r="1" fill="currentColor" stroke="none"/>']
 }
 
 const inner = computed(() => (P[props.name] || P.info).join(''))

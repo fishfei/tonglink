@@ -12,12 +12,15 @@ import '@vue-flow/controls/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
 import FlowNode from '../components/FlowNode.vue'
 import FlowEdge from '../components/FlowEdge.vue'
+import StickyNote from '../components/StickyNote.vue'
 import AppIcon from '../components/AppIcon.vue'
 import ExecutionLogExplorer from '../components/ExecutionLogExplorer.vue'
 import { api, notifyError } from '../api'
 import request from '../api'
 import { useAppStore } from '../stores'
 import { filterDatasources } from '../utils/graph'
+import { renderMarkdown } from '../utils/markdown'
+import { NOTE_COLORS, noteColorToHex, resolveNoteTheme } from '../utils/noteColor'
 
 /**
  * 流程编排页：项目过滤 + DAG 画布 + Schema 驱动属性面板 + 节点安装。
@@ -26,13 +29,26 @@ import { filterDatasources } from '../utils/graph'
  * - 点执行直接从该节点跑：触发节点连带下游，其他节点连带上游，日志仍展示整张图；
  * - 复制出的节点不带连线，改完配置可单独测试；
  * - 节点库支持「点击添加」与「拖拽入画布」两种方式；
- * - 节点 type/subtype 存进 node.data 元数据，避免从 label 反查导致配置丢失。
+ * - 节点 type/subtype 存进 node.data 元数据，避免从 label 反查导致配置丢失；
+ * - 便签（sticky note）与可执行节点分开存放，只有展示作用，没有连接点、不参与执行。
  */
 const store = useAppStore()
 const flows = ref<any[]>([])
 const current = ref<any>(null)
-const nodes = ref<any[]>([])
+const nodes = ref<any[]>([])   // 可执行节点
 const edges = ref<any[]>([])
+const notes = ref<any[]>([])   // 画布便签：不带连接点，不进入执行图
+/**
+ * VueFlow 绑定的是「节点 + 便签」的并集；它回写的数组按 type 拆回两个来源，
+ * 这样现有基于 nodes 的执行/校验逻辑完全不用感知便签。
+ */
+const canvasNodes = computed<any[]>({
+  get: () => [...nodes.value, ...notes.value],
+  set: list => {
+    nodes.value = list.filter(n => n.type !== 'sticky')
+    notes.value = list.filter(n => n.type === 'sticky')
+  }
+})
 const drawer = ref(false)
 const draft = reactive<any>({})
 const draftNodeId = ref('')
@@ -95,6 +111,10 @@ function graphSignature() {
       n.id, n.position?.x, n.position?.y,
       n.data?.title, n.data?.type, n.data?.subtype, n.data?.config
     ]),
+    no: notes.value.map((n: any) => [
+      n.id, n.position?.x, n.position?.y,
+      n.data?.content, n.data?.color, n.data?.width, n.data?.height
+    ]),
     e: edges.value.map((e: any) => [e.id, e.source, e.target, e.sourceHandle, e.targetHandle])
   })
 }
@@ -104,7 +124,7 @@ watch(graphSignature, (now, before) => {
 })
 
 // ---- 撤销 / 重做（每次图变更前的快照入栈，Ctrl+Z 回退）----
-type GraphSnapshot = { nodes: any[]; edges: any[] }
+type GraphSnapshot = { nodes: any[]; edges: any[]; notes: any[] }
 const undoStack: GraphSnapshot[] = []
 const redoStack: GraphSnapshot[] = []
 const HISTORY_LIMIT = 60
@@ -112,7 +132,8 @@ const HISTORY_LIMIT = 60
 function snapshot(): GraphSnapshot {
   return {
     nodes: JSON.parse(JSON.stringify(nodes.value)),
-    edges: JSON.parse(JSON.stringify(edges.value))
+    edges: JSON.parse(JSON.stringify(edges.value)),
+    notes: JSON.parse(JSON.stringify(notes.value))
   }
 }
 
@@ -127,6 +148,7 @@ function applySnapshot(s: GraphSnapshot) {
   hydrating = true
   nodes.value = s.nodes
   edges.value = s.edges
+  notes.value = s.notes || []
   syncMergeInputs()
   savedSignature = graphSignature()
   markDirty()
@@ -183,7 +205,7 @@ const currentProjectName = computed(() =>
   store.projects.find(p => p.id === store.projectId)?.name || '选择项目')
 
 // 自定义节点/连线组件：左进右出连接点 + 连线中点删除按钮
-const nodeTypes = { dflow: FlowNode }
+const nodeTypes = { dflow: FlowNode, sticky: StickyNote }
 const edgeTypes = { deletable: FlowEdge }
 const { screenToFlowCoordinate, viewport } = useVueFlow('editor-flow')
 // 节点外框尺寸（与 FlowNode.vue 保持一致），用于框选命中与多选外框定位
@@ -222,6 +244,16 @@ const PROTOCOL_MAP: Record<string, string> = {
   postgres: 'PostgreSQL', sqlserver: 'SQL Server', mongodb: 'MongoDB'
 }
 
+const noteDrawer = ref(false)
+const noteDraft = reactive<any>({ id: '', content: '', color: 'yellow', width: 160, height: 100 })
+const notePreview = computed(() => renderMarkdown(noteDraft.content || ''))
+// 取色器受控值：预设色转换成对应色值，自定义 #RRGGBB 原样回填
+const noteDraftHex = computed({
+  get: () => noteColorToHex(noteDraft.color),
+  set: (value: string) => { noteDraft.color = value }
+})
+const noteDraftTheme = computed(() => resolveNoteTheme(noteDraft.color))
+
 async function loadFlows() {
   flows.value = await api.flows(store.projectId)
   const target = flows.value.find(f => f.id === current.value?.id) || flows.value[0]
@@ -232,6 +264,7 @@ async function loadFlows() {
     current.value = null
     nodes.value = []
     edges.value = []
+    notes.value = []
     await nextTick()
     savedSignature = ''
     hydrating = false
@@ -253,7 +286,8 @@ function parseGraph(flow: any) {
  * setCenter，稳定且不依赖测量时序。
  */
 function fitFlowView(attempt = 0) {
-  if (!nodes.value.length) return
+  const all = [...nodes.value, ...notes.value]
+  if (!all.length) return
   window.requestAnimationFrame(() => {
     const el = viewportRef.value
     const vf: any = flowRef.value
@@ -261,13 +295,15 @@ function fitFlowView(attempt = 0) {
       if (attempt < 8) window.setTimeout(() => fitFlowView(attempt + 1), 120)
       return
     }
-    const pts = nodes.value.map((n: any) => ({
-      x: n.position?.x || 0, y: n.position?.y || 0
+    const pts = all.map((n: any) => ({
+      x: n.position?.x || 0, y: n.position?.y || 0,
+      w: n.type === 'sticky' ? (Number(n.data?.width) || 160) : NODE_W,
+      h: n.type === 'sticky' ? (Number(n.data?.height) || 100) : NODE_H
     }))
     const minX = Math.min(...pts.map(p => p.x))
-    const maxX = Math.max(...pts.map(p => p.x + NODE_W))
+    const maxX = Math.max(...pts.map(p => p.x + p.w))
     const minY = Math.min(...pts.map(p => p.y))
-    const maxY = Math.max(...pts.map(p => p.y + NODE_H))
+    const maxY = Math.max(...pts.map(p => p.y + p.h))
     const pad = 56
     const vw = el.clientWidth || 900
     const vh = el.clientHeight || 600
@@ -311,6 +347,21 @@ function toVueNode(n: any) {
       summary: nodeSummary(def, config),
       accent: theme.color,
       soft: theme.soft
+    }
+  }
+}
+
+/** 把后端 GraphNote 转成 VueFlow 便签节点；不带 Handle，因此天然无法连线。 */
+function toVueNote(n: any) {
+  return {
+    id: n.id,
+    type: 'sticky',
+    position: { x: Number(n.position?.x) || 0, y: Number(n.position?.y) || 0 },
+    data: {
+      content: n.content || '',
+      color: n.color || 'yellow',
+      width: Number(n.width) || 160,
+      height: Number(n.height) || 100
     }
   }
 }
@@ -407,7 +458,7 @@ function prettyJson(raw: any, limit = 12000) {
 function findFreePosition(preferred: { x: number; y: number }) {
   const pos = { ...preferred }
   let guard = 0
-  while (guard++ < 60 && nodes.value.some((n: any) =>
+  while (guard++ < 60 && [...nodes.value, ...notes.value].some((n: any) =>
     Math.abs(n.position.x - pos.x) < 125 && Math.abs(n.position.y - pos.y) < 115)) {
     pos.y += 130
     if (guard % 4 === 0) { pos.y = preferred.y; pos.x += 150 }
@@ -422,6 +473,7 @@ async function selectFlow(flow: any) {
   dirty.value = false
   const graph = parseGraph(flow)
   nodes.value = (graph?.nodes || []).map(toVueNode)
+  notes.value = (graph?.notes || []).filter((n: any) => n?.id).map(toVueNote)
   const nodeIds = new Set(nodes.value.map((n: any) => n.id))
   // 丢弃端点指向不存在节点的连线：历史草稿/AI 早期版本可能存了悬空边，
   // VueFlow 渲染时会因找不到节点而抛 Cannot read properties of null (reading 'parentNode')。
@@ -455,6 +507,15 @@ function graphPayload() {
       title: n.data.title,
       position: { x: Math.round(n.position?.x || 0), y: Math.round(n.position?.y || 0) },
       config: n.data.config || {}
+    })),
+    // 便签单独存放：后端不会把它当节点校验或执行，说明文字也不会污染流程逻辑
+    notes: notes.value.map(n => ({
+      id: n.id,
+      position: { x: Math.round(n.position?.x || 0), y: Math.round(n.position?.y || 0) },
+      content: n.data?.content || '',
+      color: n.data?.color || 'yellow',
+      width: Number(n.data?.width) || 160,
+      height: Number(n.data?.height) || 100
     })),
     connections: edges.value.map(e => ({
       id: e.id, source: e.source, target: e.target,
@@ -683,25 +744,27 @@ function onGlobalKeydown(e: KeyboardEvent) {
   const isUndo = mod && e.key.toLowerCase() === 'z' && !e.shiftKey
   const isRedo = mod && ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y')
   if (isUndo || isRedo) {
-    if (drawer.value || managerVisible.value || timelineVisible.value || projectDialog.value || aiVisible.value) return
+    if (drawer.value || noteDrawer.value || managerVisible.value || timelineVisible.value || projectDialog.value || aiVisible.value) return
     if (!current.value) return
     e.preventDefault()
     if (isUndo) undo(); else redo()
     return
   }
   if (e.key !== 'Delete' && e.key !== 'Backspace') return
-  if (drawer.value || managerVisible.value || timelineVisible.value || projectDialog.value || aiVisible.value) return
-  const selectedIds = new Set(nodes.value.filter((n: any) => n.selected).map((n: any) => n.id))
+  if (drawer.value || noteDrawer.value || managerVisible.value || timelineVisible.value || projectDialog.value || aiVisible.value) return
+  const selectedIds = new Set([...nodes.value, ...notes.value]
+    .filter((n: any) => n.selected).map((n: any) => n.id))
   const selectedEdgeIds = new Set(edges.value.filter((ed: any) => ed.selected).map((ed: any) => ed.id))
   if (!selectedIds.size && !selectedEdgeIds.size) return
   e.preventDefault()
   recordHistory()
   nodes.value = nodes.value.filter((n: any) => !selectedIds.has(n.id))
+  notes.value = notes.value.filter((n: any) => !selectedIds.has(n.id))
   edges.value = edges.value.filter((ed: any) =>
     !selectedEdgeIds.has(ed.id) && !selectedIds.has(ed.source) && !selectedIds.has(ed.target))
   syncMergeInputs()
   markDirty()
-  ElMessage.success(`已删除 ${selectedIds.size} 个节点、${selectedEdgeIds.size} 条连线`)
+  ElMessage.success(`已删除 ${selectedIds.size} 个节点/便签、${selectedEdgeIds.size} 条连线`)
 }
 
 // ---------------- 多选框选 ----------------
@@ -782,34 +845,38 @@ function onSelectUp() {
   })
   const minX = Math.min(a.x, b.x), maxX = Math.max(a.x, b.x)
   const minY = Math.min(a.y, b.y), maxY = Math.max(a.y, b.y)
-  // 节点外框约 48px 宽、66px 高（方框 48 + 下方名称），与画布坐标一致
-  const picked = nodes.value.filter((n: any) => {
+  // 普通节点外框约 48×66，便签按自身宽高命中
+  const picked = [...nodes.value, ...notes.value].filter((n: any) => {
     const x = n.position?.x || 0
     const y = n.position?.y || 0
-    return x < maxX && x + NODE_W > minX && y < maxY && y + NODE_H > minY
+    const w = n.type === 'sticky' ? (Number(n.data?.width) || 160) : NODE_W
+    const h = n.type === 'sticky' ? (Number(n.data?.height) || 100) : NODE_H
+    return x < maxX && x + w > minX && y < maxY && y + h > minY
   })
   // 用画布组件暴露的实例设置选中，确保 VueFlow 内部 store 与 DOM 同步；
   // 之后拖动任一选中节点，其余选中节点会按 getSelectedNodes 一起移动。
   const pickedIds = new Set(picked.map((n: any) => n.id))
   // 替换整个数组引用（VueFlow 对 props.nodes 非 deep 监听），
   // 并写入自定义选中标记，确保高亮和整体拖动不依赖 VueFlow 内部状态。
-  nodes.value = nodes.value.map((n: any) => ({
+  const applySelected = (list: any[]) => list.map((n: any) => ({
     ...n,
     selected: pickedIds.has(n.id),
     data: { ...n.data, boxSelected: pickedIds.has(n.id) }
   }))
+  nodes.value = applySelected(nodes.value)
+  notes.value = applySelected(notes.value)
   const vf = flowRef.value
   if (vf && typeof vf.addSelectedNodes === 'function') {
-    if (!selectAdditive) vf.removeSelectedNodes([...nodes.value])
+    if (!selectAdditive) vf.removeSelectedNodes([...nodes.value, ...notes.value])
     vf.addSelectedNodes(picked)
   }
   ElMessage.info(picked.length
-    ? `已选中 ${picked.length} 个节点，可拖动外框或任一节点整体移动`
+    ? `已选中 ${picked.length} 个节点/便签，可拖动外框或任一节点整体移动`
     : '选框内没有节点')
 }
 
 // ---------------- 多选外框：工作流风格蓝色虚框 + 整体拖动 ----------------
-const selectedNodeIds = computed(() => nodes.value
+const selectedNodeIds = computed(() => [...nodes.value, ...notes.value]
   .filter((n: any) => n.selected || n.data?.boxSelected)
   .map((n: any) => n.id))
 
@@ -817,12 +884,16 @@ const selectedNodeIds = computed(() => nodes.value
 const selectionBox = computed(() => {
   if (!boxSelectionActive.value || selectedNodeIds.value.length < 2) return null
   const ids = new Set(selectedNodeIds.value)
-  const picked = nodes.value.filter((n: any) => ids.has(n.id))
+  const picked = [...nodes.value, ...notes.value].filter((n: any) => ids.has(n.id))
   if (picked.length < 2) return null
+  const sizeOf = (n: any) => ({
+    w: n.type === 'sticky' ? (Number(n.data?.width) || 160) : NODE_W,
+    h: n.type === 'sticky' ? (Number(n.data?.height) || 100) : NODE_H
+  })
   const minX = Math.min(...picked.map((n: any) => n.position?.x || 0))
   const minY = Math.min(...picked.map((n: any) => n.position?.y || 0))
-  const maxX = Math.max(...picked.map((n: any) => (n.position?.x || 0) + NODE_W))
-  const maxY = Math.max(...picked.map((n: any) => (n.position?.y || 0) + NODE_H))
+  const maxX = Math.max(...picked.map((n: any) => (n.position?.x || 0) + sizeOf(n).w))
+  const maxY = Math.max(...picked.map((n: any) => (n.position?.y || 0) + sizeOf(n).h))
   const vp = viewport.value || { x: 0, y: 0, zoom: 1 }
   const pad = 12
   return {
@@ -836,9 +907,11 @@ const selectionBox = computed(() => {
 
 function clearNodeSelection() {
   boxSelectionActive.value = false
-  nodes.value = nodes.value.map((n: any) => ({
+  const clear = (list: any[]) => list.map((n: any) => ({
     ...n, selected: false, data: { ...n.data, boxSelected: false }
   }))
+  nodes.value = clear(nodes.value)
+  notes.value = clear(notes.value)
   edges.value = edges.value.map((e: any) => ({ ...e, selected: false }))
 }
 
@@ -854,7 +927,7 @@ function startBoxDrag(e: MouseEvent) {
   boxDrag = {
     startX: e.clientX,
     startY: e.clientY,
-    base: new Map(nodes.value
+    base: new Map([...nodes.value, ...notes.value]
       .filter((n: any) => ids.has(n.id))
       .map((n: any) => [n.id, { x: n.position?.x || 0, y: n.position?.y || 0 }] as const))
   }
@@ -867,10 +940,12 @@ function onBoxDragMove(e: MouseEvent) {
   const zoom = viewport.value?.zoom || 1
   const dx = (e.clientX - boxDrag.startX) / zoom
   const dy = (e.clientY - boxDrag.startY) / zoom
-  nodes.value = nodes.value.map((n: any) => {
+  const move = (list: any[]) => list.map((n: any) => {
     const base = boxDrag!.base.get(n.id)
     return base ? { ...n, position: { x: base.x + dx, y: base.y + dy } } : n
   })
+  nodes.value = move(nodes.value)
+  notes.value = move(notes.value)
 }
 function onBoxDragEnd() {
   window.removeEventListener('mousemove', onBoxDragMove)
@@ -989,14 +1064,17 @@ async function onNodeClick(payload: any) {
     boxSelectionActive.value = false
     const vf: any = flowRef.value
     if (vf && typeof vf.removeSelectedNodes === 'function' && clickedId) {
-      const others = nodes.value.filter((n: any) => n.selected && n.id !== clickedId)
+      const others = [...nodes.value, ...notes.value]
+        .filter((n: any) => n.selected && n.id !== clickedId)
       if (others.length) vf.removeSelectedNodes(others)
     }
-    nodes.value = nodes.value.map((n: any) => ({
+    const selectOne = (list: any[]) => list.map((n: any) => ({
       ...n,
       selected: n.id === clickedId,
       data: { ...n.data, boxSelected: n.id === clickedId }
     }))
+    nodes.value = selectOne(nodes.value)
+    notes.value = selectOne(notes.value)
     edges.value = edges.value.map((e: any) => ({ ...e, selected: false }))
     return
   }
@@ -1005,22 +1083,24 @@ async function onNodeClick(payload: any) {
   const gn: any = vf?.getNodes
   const list: any[] = (gn && typeof gn === 'object' && 'value' in gn ? gn.value : gn) || []
   const ids = new Set(list.filter((n: any) => n.selected).map((n: any) => n.id))
-  nodes.value = nodes.value.map((n: any) => ({
+  const syncBox = (items: any[]) => items.map((n: any) => ({
     ...n,
     data: { ...n.data, boxSelected: ids.has(n.id) }
   }))
+  nodes.value = syncBox(nodes.value)
+  notes.value = syncBox(notes.value)
 }
 
 function onNodeDragStart(e: any) {
   recordHistory()
   const draggedId = e.node?.id
-  const selectedIds = nodes.value
+  const selectedIds = [...nodes.value, ...notes.value]
     .filter((n: any) => n.selected || n.data?.boxSelected)
     .map((n: any) => n.id)
   if (selectedIds.length > 1 && selectedIds.includes(draggedId)) {
     dragSync = {
       others: selectedIds.filter(id => id !== draggedId),
-      base: Object.fromEntries(nodes.value
+      base: Object.fromEntries([...nodes.value, ...notes.value]
         .filter((n: any) => selectedIds.includes(n.id))
         .map((n: any) => [n.id, { x: n.position.x, y: n.position.y }])),
       origin: { x: e.node.position.x, y: e.node.position.y }
@@ -1032,11 +1112,13 @@ function onNodeDrag(e: any) {
   if (!dragSync || !e.node) return
   const dx = e.node.position.x - dragSync.origin.x
   const dy = e.node.position.y - dragSync.origin.y
-  nodes.value = nodes.value.map((n: any) => {
+  const move = (list: any[]) => list.map((n: any) => {
     if (n.id === e.node.id || !dragSync!.others.includes(n.id)) return n
     const base = dragSync!.base[n.id]
     return { ...n, position: { x: base.x + dx, y: base.y + dy } }
   })
+  nodes.value = move(nodes.value)
+  notes.value = move(notes.value)
 }
 
 function onNodeDragStop() {
@@ -1047,6 +1129,9 @@ function onNodeDragStop() {
 function onConnect(params: any) {
   // 自连与重复连线没有意义，直接忽略
   if (!params.source || !params.target || params.source === params.target) return
+  // 便签没有连接点；历史数据若残留从便签拖出的连线也在这里彻底拦截
+  const noteIds = new Set(notes.value.map((n: any) => n.id))
+  if (noteIds.has(params.source) || noteIds.has(params.target)) return
   if (edges.value.some((e: any) => e.source === params.source && e.target === params.target
       && (e.sourceHandle || 'out') === (params.sourceHandle || 'out'))) return
   recordHistory()
@@ -1087,8 +1172,12 @@ function insertNodeIntoEdge(edge: any, nodeId: string) {
   markDirty()
 }
 
-/** 双击节点打开属性配置（单击仅选中并拖动）。 */
+/** 双击节点打开属性配置；双击便签打开 Markdown 编辑器（单击仅选中并拖动）。 */
 function onNodeDoubleClick({ node }: any) {
+  if (node.type === 'sticky') {
+    openNoteEditor(node.id)
+    return
+  }
   const def = definitions.value.find(d => d.type === node.data.type && d.subtype === node.data.subtype)
   if (!def) {
     ElMessage.warning('未找到节点定义，请先安装该节点')
@@ -1160,6 +1249,113 @@ function deleteNode() {
   markDirty()
 }
 
+// ---------------- 便签：编辑 / 复制 / 删除 ----------------
+function openNoteEditor(id: string) {
+  const note = notes.value.find((n: any) => n.id === id)
+  if (!note) return
+  noteDraft.id = note.id
+  noteDraft.content = note.data?.content || ''
+  noteDraft.color = note.data?.color || 'yellow'
+  noteDraft.width = Number(note.data?.width) || 160
+  noteDraft.height = Number(note.data?.height) || 100
+  noteDrawer.value = true
+}
+
+function saveNoteConfig() {
+  const note = notes.value.find((n: any) => n.id === noteDraft.id)
+  if (!note) return
+  recordHistory()
+  note.data = {
+    ...note.data,
+    content: String(noteDraft.content || ''),
+    color: noteDraft.color || 'yellow',
+    width: Math.max(80, Number(noteDraft.width) || 160),
+    height: Math.max(50, Number(noteDraft.height) || 100)
+  }
+  noteDrawer.value = false
+  markDirty()
+  ElMessage.success('便签已更新，切换流程时会自动保存')
+}
+
+/** 在画布上新增便签；新建后立刻打开编辑器，省一次双击。 */
+function addStickyNote(position?: { x: number; y: number }) {
+  if (!current.value) return
+  recordHistory()
+  const pos = findFreePosition(position || {
+    x: 220 + notes.value.length * 40,
+    y: 160 + notes.value.length * 30
+  })
+  const note = toVueNote({
+    id: 'note-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+    position: pos, content: '', color: 'yellow', width: 160, height: 100
+  })
+  notes.value.push(note)
+  markDirty()
+  openNoteEditor(note.id)
+}
+
+/** 便签工具栏动作：编辑 / 复制 / 改颜色 / 删除，走独立事件避免与节点工具栏混淆。 */
+function onNoteAction(event: Event) {
+  const detail = (event as CustomEvent).detail || {}
+  if (!detail.id) return
+  if (detail.action === 'edit') openNoteEditor(detail.id)
+  else if (detail.action === 'duplicate') duplicateNote(detail.id)
+  else if (detail.action === 'delete') removeNodeById(detail.id)
+  else if (detail.action === 'color') changeNoteColor(detail.id, detail.color)
+  else if (detail.action === 'resize-start') recordHistory()
+}
+
+/** 工具栏快速改色：只替换 data.color，内容与其他配置保持不变。 */
+function changeNoteColor(id: string, color: string) {
+  const note = notes.value.find((n: any) => n.id === id)
+  if (!note || !color || note.data?.color === color) return
+  recordHistory()
+  notes.value = notes.value.map((n: any) =>
+    n.id === id ? { ...n, data: { ...n.data, color } } : n)
+  markDirty()
+}
+
+/** 便签 8 向拖拽缩放：屏幕像素增量按当前缩放换算；拖左/上边时同步移动位置，保持对边不动。 */
+function onNoteResize(event: Event) {
+  const d = (event as CustomEvent).detail || {}
+  if (!d.id) return
+  const zoom = viewport.value?.zoom || 1
+  const edge = String(d.edge || 'se')
+  const dx = Number(d.dx || 0) / zoom
+  const dy = Number(d.dy || 0) / zoom
+  const startWidth = Number(d.startWidth)
+  const startHeight = Number(d.startHeight)
+  const width = Math.max(80, Math.min(800,
+    Math.round(startWidth + (edge.includes('w') ? -dx : edge.includes('e') ? dx : 0))))
+  const height = Math.max(50, Math.min(600,
+    Math.round(startHeight + (edge.includes('n') ? -dy : edge.includes('s') ? dy : 0))))
+  const x = edge.includes('w') ? Math.round(Number(d.startX) + startWidth - width) : Number(d.startX)
+  const y = edge.includes('n') ? Math.round(Number(d.startY) + startHeight - height) : Number(d.startY)
+  notes.value = notes.value.map((n: any) =>
+    n.id === d.id
+      ? { ...n, position: { x: x || 0, y: y || 0 }, data: { ...n.data, width, height } }
+      : n)
+}
+
+/** 点击画布空白区：通知所有便签清掉焦点（VueFlow 不会主动 blur 自定义节点）。 */
+function onPaneClick() {
+  window.dispatchEvent(new Event('dflow:canvas-blur'))
+}
+
+function duplicateNote(id: string) {
+  const source = notes.value.find((n: any) => n.id === id)
+  if (!source) return
+  recordHistory()
+  const clone = JSON.parse(JSON.stringify(source))
+  clone.id = 'note-' + Date.now() + '-' + Math.floor(Math.random() * 1000)
+  clone.position = findFreePosition({ x: source.position.x + 60, y: source.position.y + 60 })
+  clone.selected = false
+  clone.data = { ...clone.data, boxSelected: false }
+  notes.value.push(clone)
+  markDirty()
+  ElMessage.success('便签已复制')
+}
+
 /** 节点工具栏动作：从全局事件里取节点 ID，避免 VueFlow 内部组件 emit 不透传。 */
 function onNodeAction(event: Event) {
   const detail = (event as CustomEvent).detail || {}
@@ -1188,8 +1384,10 @@ function duplicateNode(id: string) {
 function removeNodeById(id: string) {
   recordHistory()
   nodes.value = nodes.value.filter((n: any) => n.id !== id)
+  notes.value = notes.value.filter((n: any) => n.id !== id)
   edges.value = edges.value.filter((e: any) => e.source !== id && e.target !== id)
   if (draftNodeId.value === id) drawer.value = false
+  if (noteDraft.id === id) noteDrawer.value = false
   syncMergeInputs()
   markDirty()
 }
@@ -1270,6 +1468,14 @@ function onPaletteDragStart(event: DragEvent, def: any) {
 }
 function onPaletteDragEnd() { draggingType.value = '' }
 
+/** 便签从节点库拖入：复用同一套 dataTransfer，但用保留字 sticky 标识。 */
+function onNoteDragStart(event: DragEvent) {
+  if (!event.dataTransfer) return
+  draggingType.value = 'sticky'
+  event.dataTransfer.setData('text/plain', 'sticky')
+  event.dataTransfer.effectAllowed = 'copy'
+}
+
 /** 画布拖拽经过：允许放置。 */
 function onDragOver(event: DragEvent) {
   event.preventDefault()
@@ -1281,11 +1487,15 @@ function onDrop(event: DragEvent) {
   event.preventDefault()
   const payload = event.dataTransfer?.getData('text/plain') || draggingType.value
   draggingType.value = ''
-  if (!payload) return
+  if (!payload || !current.value) return
+  const pos = screenToFlowCoordinate({ x: event.clientX, y: event.clientY })
+  if (payload === 'sticky') {
+    addStickyNote({ x: pos.x, y: pos.y })
+    return
+  }
   const [type, subtype] = payload.split(':')
   const def = definitions.value.find(d => d.type === type && d.subtype === subtype)
-  if (!def || !current.value) return
-  const pos = screenToFlowCoordinate({ x: event.clientX, y: event.clientY })
+  if (!def) return
   addNodeAt(def, { x: pos.x - 48, y: pos.y - 48 }, false)
   ElMessage.success(`已添加节点「${def.title}」，双击可配置属性`)
 }
@@ -1389,6 +1599,8 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('dflow:remove-edge', onRemoveEdgeEvent)
   window.addEventListener('dflow:node-action', onNodeAction)
+  window.addEventListener('dflow:note-action', onNoteAction)
+  window.addEventListener('dflow:note-resize', onNoteResize)
   document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pagehide', onPageHide)
   store.loadSources()
@@ -1414,6 +1626,8 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('dflow:remove-edge', onRemoveEdgeEvent)
   window.removeEventListener('dflow:node-action', onNodeAction)
+  window.removeEventListener('dflow:note-action', onNoteAction)
+  window.removeEventListener('dflow:note-resize', onNoteResize)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('mousemove', onSelectMove)
@@ -1473,6 +1687,12 @@ onUnmounted(() => {
           <div class="palette-title" style="margin:0">节点库 · 点击或拖入画布</div>
           <el-button link type="primary" size="small" @click="openManager">节点管理</el-button>
         </div>
+        <button class="palette-item note-palette-item" draggable="true"
+                title="点击添加便签，或拖到画布：记录说明文字，支持 Markdown，不能连线"
+                @click="addStickyNote()" @dragstart="onNoteDragStart" @dragend="onPaletteDragEnd">
+          <AppIcon name="note" :size="15" class="palette-icon" style="color:#b45309" />
+          <span>便签 · 笔记</span>
+        </button>
         <div v-for="(items, type) in groups" :key="type">
           <div class="palette-title">{{ type }}</div>
           <div class="palette-grid">
@@ -1509,6 +1729,7 @@ onUnmounted(() => {
         <div class="toolbar-actions">
           <el-button size="small" :disabled="!undoStack.length" title="撤销 (Ctrl+Z)" @click="undo">↶ 撤销</el-button>
           <el-button size="small" :disabled="!redoStack.length" title="重做 (Ctrl+Shift+Z)" @click="redo">↷ 重做</el-button>
+          <el-button size="small" title="在画布上添加便签：记录说明，支持 Markdown，不能连线" @click="addStickyNote()">＋ 便签</el-button>
           <el-button type="primary" size="small" :loading="running" @click="runFlow">运行</el-button>
           <el-button size="small" @click="saveFlow">保存</el-button>
           <el-button size="small" @click="download(`/api/v1/flows/${current?.id}/export`)">导出</el-button>
@@ -1533,7 +1754,7 @@ onUnmounted(() => {
            :class="{ 'multi-select-active': !!selectionBox, 'multi-select-dragging': boxDragging }"
            @mousedown.capture="onViewportMouseDown"
            @dragover="onDragOver" @drop="onDrop">
-        <VueFlow v-if="current" ref="flowRef" id="editor-flow" v-model:nodes="nodes" v-model:edges="edges"
+        <VueFlow v-if="current" ref="flowRef" id="editor-flow" v-model:nodes="canvasNodes" v-model:edges="edges"
                  :node-types="nodeTypes" :edge-types="edgeTypes"
                  fit-view-on-init :min-zoom="0.3" :max-zoom="1.8" :snap-to-grid="true" :snap-grid="[16, 16]"
                  :connection-radius="32" :delete-key-code="null"
@@ -1542,6 +1763,7 @@ onUnmounted(() => {
                  :pan-on-drag="[1, 2]"
                  :default-edge-options="{ type: 'deletable' }"
                  @connect="onConnect" @node-double-click="onNodeDoubleClick" @node-click="onNodeClick"
+                 @pane-click="onPaneClick"
                  @node-drag-start="onNodeDragStart" @node-drag="onNodeDrag" @node-drag-stop="onNodeDragStop">
           <Background :gap="16" pattern-color="#e2e8f0" />
           <Controls />
@@ -1566,6 +1788,7 @@ onUnmounted(() => {
       </div>
       <div class="canvas-status">
         <span>节点 <strong>{{ nodes.length }}</strong></span>
+        <span>便签 <strong>{{ notes.length }}</strong></span>
         <span>连线 <strong>{{ edges.length }}</strong></span>
         <span :class="dirty ? 'save-state dirty' : 'save-state'">
           {{ saving ? '保存中…' : (dirty ? '● 有未保存修改（切换流程自动保存）' : (lastSavedAt ? `✓ 已自动保存 ${lastSavedAt}` : '✓ 已是最新')) }}
@@ -1653,6 +1876,54 @@ onUnmounted(() => {
         <el-button type="danger" @click="deleteNode">删除节点</el-button>
         <el-button @click="drawer = false">取消</el-button>
         <el-button type="primary" @click="saveNodeConfig">保存配置</el-button>
+      </template>
+    </el-drawer>
+
+    <!-- 便签编辑器：内容支持 Markdown，颜色与尺寸随流程保存 -->
+    <el-drawer v-model="noteDrawer" title="编辑便签" size="480px">
+      <div class="muted" style="margin-bottom:12px;font-size:12px">
+        便签只用于记录说明，不能与节点连线，也不会被执行。双击画布上的便签可再次编辑。
+      </div>
+      <el-form label-position="top">
+        <el-form-item label="颜色">
+          <div class="note-colors">
+            <button v-for="c in NOTE_COLORS" :key="c.key" type="button"
+                    class="note-color" :class="{ active: noteDraft.color === c.key }"
+                    :title="c.label" :style="{ background: c.bg }"
+                    @click="noteDraft.color = c.key">
+              <AppIcon v-if="noteDraft.color === c.key" name="check" :size="12" />
+            </button>
+          </div>
+          <div class="note-custom-color">
+            <label class="note-custom-swatch" title="使用取色器选择任意颜色">
+              <input type="color" v-model="noteDraftHex" />
+            </label>
+            <span>自定义颜色</span>
+            <code>{{ noteDraftHex }}</code>
+          </div>
+        </el-form-item>
+        <el-form-item label="内容（支持 Markdown）">
+          <el-input v-model="noteDraft.content" type="textarea" :rows="12" spellcheck="false"
+                    placeholder="# 标题&#10;- 要点一&#10;- 要点二&#10;&#10;**粗体**、*斜体*、`代码`、[链接](https://...)" />
+          <div class="muted" style="font-size:11px;margin-top:4px">
+            支持标题、列表、引用、代码块、粗体/斜体/删除线、行内代码与链接。
+          </div>
+        </el-form-item>
+        <el-form-item label="预览">
+          <div class="note-preview" :style="{ background: noteDraftTheme.bg, color: noteDraftTheme.text, borderColor: noteDraftTheme.border }"
+               v-html="notePreview"></div>
+        </el-form-item>
+        <el-form-item label="尺寸（像素）">
+          <div style="display:flex;gap:10px;width:100%">
+            <el-input-number v-model="noteDraft.width" :min="80" :max="800" :step="20" style="width:50%" />
+            <el-input-number v-model="noteDraft.height" :min="50" :max="600" :step="20" style="width:50%" />
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button type="danger" @click="removeNodeById(noteDraft.id)">删除便签</el-button>
+        <el-button @click="noteDrawer = false">取消</el-button>
+        <el-button type="primary" @click="saveNoteConfig">保存便签</el-button>
       </template>
     </el-drawer>
 

@@ -13,6 +13,7 @@ import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
 import FlowNode from './FlowNode.vue'
 import FlowEdge from './FlowEdge.vue'
+import StickyNote from './StickyNote.vue'
 import { api } from '../api'
 import { useAppStore } from '../stores'
 
@@ -53,7 +54,7 @@ const diagnosis = ref<any>(null)
 const diagVisible = ref(false)
 const diagLoading = ref(false)
 
-const nodeTypes = { dflow: FlowNode }
+const nodeTypes = { dflow: FlowNode, sticky: StickyNote }
 const edgeTypes = { deletable: FlowEdge }
 // 与编排页一致：节点统一中性外观，图标按 subtype 自动选择
 const NODE_THEME: Record<string, any> = {
@@ -103,6 +104,22 @@ function toVueNode(n: any) {
       config: n.config || {},
       accent: theme.color,
       soft: theme.soft,
+      readonly: true
+    }
+  }
+}
+
+/** 执行快照里的便签也画进日志流程图：只读渲染，不显示工具栏与缩放手柄。 */
+function toVueNote(n: any) {
+  return {
+    id: n.id,
+    type: 'sticky',
+    position: { x: Number(n.position?.x) || 0, y: Number(n.position?.y) || 0 },
+    data: {
+      content: n.content || '',
+      color: n.color || 'yellow',
+      width: Number(n.width) || 160,
+      height: Number(n.height) || 100,
       readonly: true
     }
   }
@@ -290,7 +307,10 @@ async function select(row: any) {
     // 绝不回退到当前草稿/发布图，否则历史流程图会随编排变化。
     const raw = row.graphJson || ''
     const graph = typeof raw === 'string' ? JSON.parse(raw || '{}') : (raw || {})
-    diagramNodes.value = decoratedNodes((graph.nodes || []).map(toVueNode), statuses)
+    diagramNodes.value = [
+      ...decoratedNodes((graph.nodes || []).map(toVueNode), statuses),
+      ...(graph.notes || []).filter((n: any) => n?.id).map(toVueNote)
+    ]
     diagramEdges.value = decoratedEdges((graph.connections || []).map((e: any) =>
       makeEdge(e.id, e.source, e.target, e.sourceHandle || 'out', e.targetHandle || 'in')), statuses)
   } catch {

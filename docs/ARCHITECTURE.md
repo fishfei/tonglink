@@ -143,8 +143,9 @@ frontend/
 - 基于 **`@vue-flow/core` 1.48.x** 及 `background` / `controls` / `minimap` / `node-resizer` 配套包；自定义节点组件、自定义贝塞尔边。
 - 交互与原型保持一致：**单击选中并可拖动，双击打开属性配置**，Delete 删除，拖拽端口连线，滚轮缩放。
 - 保存时把 `nodes[]`（id/type/subtype/position/config）与 `edges[]`（id/source/target/sourceHandle/targetHandle）序列化为流程 JSON。
+- **便签（sticky note）单独存 `notes[]`**（id/position/content/color/width/height），不渲染连接点、不参与连线、环检测、拓扑排序与执行；内容按 Markdown 渲染，支持配色与自定义尺寸（默认 160×100，四边与四角均可鼠标拖拽缩放，最小 80×50；拖左/上边会同步移动便签位置）。便签悬浮/获得焦点/选中时顶部浮现编辑、复制、改颜色、删除按钮；颜色除 6 种预设外还支持取色器选择任意 `#RRGGBB`（深色背景自动切换浅色文字）。画布上它与节点一起展示，但后端从不把它当成可执行节点。
 - 连线前做环检测（拓扑排序），有环则拒绝并提示；流程发布时后端再校验一次。例外：连向循环分批节点（logic:loop）的回边是合法的迭代驱动边，校验时会忽略它，其余环仍被拒绝。
-- 撤销/重做用快照栈（限制 50 步）。
+- 撤销/重做用快照栈（限制 60 步），快照同时覆盖节点、连线与便签。执行日志的流程图读取当次执行冻结的图快照，便签也按只读方式一起渲染。
 
 **c. 状态与权限**
 
@@ -287,9 +288,21 @@ backend/
   ],
   "connections": [
     { "id": "e11", "source": "n11", "target": "n13", "sourceHandle": "out", "targetHandle": "in" }
+  ],
+  "notes": [
+    {
+      "id": "note-1",
+      "position": { "x": 80, "y": 40 },
+      "content": "# 采集说明\n每 5 分钟读取一次温度点位。",
+      "color": "yellow",
+      "width": 160,
+      "height": 100
+    }
   ]
 }
 ```
+
+`notes` 是可选的展示字段：老流程没有该字段时按空列表处理；便签的 `content` 是 Markdown 原文（兼容 `#标题` 与 `# 标题`），`color` 取 `yellow/green/blue/pink/purple/gray` 或任意 `#RRGGBB` 自定义色值。
 
 ### 5.2 节点定义（NodeDefinition）
 

@@ -470,7 +470,7 @@ public class DataInitializer implements CommandLineRunner {
         }
         if (!changed) return;
         FlowGraph updated = new FlowGraph(current.schemaVersion(), current.id(), current.name(),
-                current.projectId(), current.settings(), patched, current.connections());
+                current.projectId(), current.settings(), patched, current.connections(), current.notes());
         String json = JsonUtil.stringify(updated);
         // 发布快照保持不动；测试流默认未发布，手动运行使用草稿图
         String published = existing.publishedGraphJson();

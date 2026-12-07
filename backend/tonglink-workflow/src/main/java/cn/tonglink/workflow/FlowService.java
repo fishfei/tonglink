@@ -12,6 +12,7 @@ import cn.tonglink.model.entity.Flow;
 import cn.tonglink.model.entity.FlowVersion;
 import cn.tonglink.model.flow.FlowGraph;
 import cn.tonglink.model.flow.GraphEdge;
+import cn.tonglink.model.flow.GraphNote;
 import cn.tonglink.model.flow.GraphNode;
 import cn.tonglink.node.NodeRegistry;
 import cn.tonglink.repository.FlowRepository;
@@ -321,10 +322,16 @@ public class FlowService {
                     idMap.getOrDefault(e.target(), e.target()),
                     e.sourceHandle(), e.targetHandle()));
         }
+        // 便签没有连线，但仍重新生成 ID，避免与画布上已有便签撞号
+        List<GraphNote> notes = new ArrayList<>();
+        for (GraphNote note : graph.notes()) {
+            notes.add(new GraphNote("note-" + IdUtil.next(), note.position(), note.content(),
+                    note.color(), note.width(), note.height()));
+        }
 
         String flowId = IdUtil.prefix("FLOW");
         String name = nullToEmpty(graph.name()) + "（导入）";
-        FlowGraph imported = new FlowGraph(1, flowId, name, projectId, graph.settings(), nodes, edges);
+        FlowGraph imported = new FlowGraph(1, flowId, name, projectId, graph.settings(), nodes, edges, notes);
         String now = now();
         Flow flow = new Flow(flowId, projectId, name, "由 JSON 导入", "paused",
                 JsonUtil.stringify(imported), 0, "—", "—", 0L, "—", now, now);
