@@ -8,6 +8,7 @@ import cn.tonglink.common.ApiException;
 import cn.tonglink.common.Codes;
 import cn.tonglink.common.IdUtil;
 import cn.tonglink.common.JsonUtil;
+import cn.tonglink.common.TransactionSupport;
 import cn.tonglink.connector.NodeExecutor;
 import cn.tonglink.connector.NodeExecutorRegistry;
 import cn.tonglink.connector.NodeLogException;
@@ -44,6 +45,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 执行引擎：把流程图变成一次可暂停、可恢复的运行。
@@ -80,6 +82,7 @@ public class ExecutionService {
     private final ExecutionRepository executions;
     private final FlowRepository flowsRepo;
     private final MetaRepository meta;
+    private final ExecutionPersistenceService persistence;
     private final FlowService flowService;
     private final NodeExecutorRegistry executorRegistry;
     private final ExecutionQueue queue;
@@ -98,7 +101,8 @@ public class ExecutionService {
     private final int ioPreviewChars;
 
     public ExecutionService(ExecutionRepository executions, FlowRepository flowsRepo,
-                            MetaRepository meta, FlowService flowService,
+                            MetaRepository meta, ExecutionPersistenceService persistence,
+                            FlowService flowService,
                             NodeExecutorRegistry executorRegistry, ExecutionQueue queue,
                             ExecutionEventBus bus,
                             @Value("${tonglink.execution.running-stale-ms:1800000}") long runningStaleMs,
@@ -107,6 +111,7 @@ public class ExecutionService {
         this.executions = executions;
         this.flowsRepo = flowsRepo;
         this.meta = meta;
+        this.persistence = persistence;
         this.flowService = flowService;
         this.executorRegistry = executorRegistry;
         this.queue = queue;
@@ -153,30 +158,45 @@ public class ExecutionService {
         String now = now();
         Execution e = new Execution(id, flowId, flow.publishedVersion(), triggerType,
                 "PENDING", now, null, 0L, null, idempotencyKey);
-        executions.saveExecution(e);
         // 记录本次实际使用的图：手动运行跑草稿，定时/外部触发跑发布快照。
         // 日志页据此画图，避免新增节点后仍显示旧的发布快照。
         boolean manualRun = "manual".equals(triggerType);
         boolean usePublished = !manualRun && "active".equals(flow.status())
                 && flow.publishedGraphJson() != null && !flow.publishedGraphJson().isBlank();
-        executions.saveGraph(id, graphOverride != null ? graphOverride
-                : (usePublished ? flow.publishedGraphJson() : flow.graphJson()));
-        if (input != null && !input.isEmpty()) {
-            executions.saveInput(id, JsonUtil.stringify(input));
-        }
+        String graphJson = graphOverride != null ? graphOverride
+                : (usePublished ? flow.publishedGraphJson() : flow.graphJson());
+        String inputJson = input == null || input.isEmpty() ? null : JsonUtil.stringify(input);
+        // 落库由短事务完成。这里不能紧接着入队：submit 可能运行在调用方的事务中
+        // （定时触发 fire() 就是 @Transactional），此时 createExecution 只是加入外层事务，
+        // 尚未提交；消费者会先于提交读到记录，执行因此永远停在 PENDING。
+        // 统一把「入队 + 事件」推迟到当前事务提交之后再执行。
+        persistence.createExecution(e, graphJson, inputJson);
 
         String flowName = flow.name() == null ? flow.id() : flow.name();
+        // 日志必须在注册回调之前写：afterCommit 阶段数据库连接仍绑定在线程上，
+        // 此时再做 DB 写入会错误地加入正在收尾的事务。
+        writeLog(e.id(), null, "INFO", "执行已提交，等待入队，流程：" + flowName);
+        TransactionSupport.afterCommit(() -> dispatch(e, flowName));
+        return e;
+    }
+
+    /**
+     * 把已落库的执行投递到队列并广播入队事件。
+     *
+     * <p>由 {@link #submit} 通过 {@link TransactionSupport#afterCommit} 调用，
+     * 因此一定执行在外层事务提交之后；无事务时同步执行。
+     * 这里刻意只做内存操作：入队失败时不写库，由调度器的过期 PENDING 兜底统一标记失败，
+     * 避免在事务收尾阶段产生不可预期的写入。</p>
+     */
+    private void dispatch(Execution e, String flowName) {
+        String id = e.id();
         try {
             queue.publish(id);
+            bus.publish(id, "queued", Map.of("flowName", flowName));
         } catch (RuntimeException ex) {
-            // 队列已满/已关闭时不能留下永远卡在 PENDING 的执行记录
-            log.warn("执行入队失败，标记为失败：{}，原因：{}", id, ex.getMessage());
-            markFailed(e, "执行入队失败：" + ex.getMessage());
-            return e;
+            log.error("执行入队失败，执行将保持 PENDING 直至兜底清理：{}，原因：{}",
+                    id, ex.getMessage());
         }
-        writeLog(id, null, "INFO", "执行已入队，流程：" + flowName);
-        bus.publish(id, "queued", Map.of("flowName", flowName));
-        return e;
     }
 
     /** 从节点发起执行时，目标节点写在幂等键里；执行时据此推导子图范围。 */
@@ -253,28 +273,35 @@ public class ExecutionService {
      *
      * @return 本次恢复的执行数
      */
+    @Transactional
     public int resumeDue() {
         List<WaitState> due = executions.dueWaits(LocalDateTime.now().format(TIME_FORMAT));
-        int resumed = 0;
+        List<String> toRepublish = new ArrayList<>();
         // 兜底：进程在「删除断点 → 改回 RUNNING」之间崩溃时，执行会卡在 WAITING
         for (Execution stuck : executions.executions(null, "WAITING", 100)) {
-            if (executions.wait(stuck.id()) == null && republish(stuck.id())) {
-                resumed++;
+            if (executions.wait(stuck.id()) == null) {
+                toRepublish.add(stuck.id());
             }
         }
         for (WaitState wait : due) {
             Execution execution = executions.execution(wait.executionId());
             if (execution == null || "SUCCESS".equals(execution.status())
                     || "FAILED".equals(execution.status())) {
-                executions.deleteWait(wait.executionId());
+                persistence.deleteWait(wait.executionId());
                 continue;
             }
             // 断点由 execute() 读取快照后删除；这里不能提前删，否则执行会从头重跑
-            if (republish(wait.executionId())) {
-                resumed++;
-            }
+            toRepublish.add(wait.executionId());
         }
-        return resumed;
+        // 与 submit 同理：断点删除等写入本轮事务提交后再入队，避免消费者读到未提交状态
+        if (!toRepublish.isEmpty()) {
+            TransactionSupport.afterCommit(() -> {
+                for (String executionId : toRepublish) {
+                    republish(executionId);
+                }
+            });
+        }
+        return toRepublish.size();
     }
 
     /** 重新投递失败不能中断整轮恢复，下个调度周期会再试。 */
@@ -290,6 +317,10 @@ public class ExecutionService {
 
     /**
      * 执行指定任务（由队列消费者调用）。
+     *
+     * <p>这里刻意不把整个执行循环包成一个大事务：节点执行包含 HTTP / 数据库 / LLM 等外部 I/O，
+     * 长事务会一直占用数据库连接与写锁。所有数据库写入都通过
+     * {@link ExecutionPersistenceService} 的短事务完成，事务边界仍在 Service 层。</p>
      *
      * @param executionId 执行 ID
      */
@@ -335,7 +366,7 @@ public class ExecutionService {
                 // 不写回 outputs 的话，下游 collectInput 会认为上游没有产出，拿到空列表。
                 List<Map<String, Object>> passed = rows(snap.get("nodeInput"));
                 outputs.put(wait.nodeId(), passed);
-                executions.completeNode(executionId, wait.nodeId(),
+                persistence.completeNode(executionId, wait.nodeId(),
                         System.currentTimeMillis() - LocalDateTime.parse(wait.createdAt())
                                 .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli(),
                         previewJson(passed));
@@ -345,10 +376,10 @@ public class ExecutionService {
                         Map.of("nodeId", wait.nodeId(), "count", passed.size()));
             } catch (Exception e) {
                 markFailed(execution, "恢复延时断点失败：" + e.getMessage());
-                executions.deleteWait(executionId);
+                persistence.deleteWait(executionId);
                 return;
             }
-            executions.deleteWait(executionId);
+            persistence.deleteWait(executionId);
             updateStatus(execution, "RUNNING", null, records);
             writeLog(executionId, null, "INFO", "延时到期，流程恢复执行");
             bus.publish(executionId, "resumed", Map.of("flowId", flow.id()));
@@ -526,13 +557,11 @@ public class ExecutionService {
             }
             records = recordsRef[0];
 
-            updateStatus(execution, "SUCCESS", null, records);
-            writeLog(executionId, null, "INFO", "执行成功，共采集/写入 " + records + " 条");
+            // 状态、汇总日志与流程统计在同一个短事务里完成；
+            // 从节点发起的调试执行不污染流程的累计运行统计。
+            long successSeq = executions.maxSeq(executionId) + 1;
+            persistence.finishExecution(execution, records, flow, !isNodeTest(execution), successSeq);
             bus.publish(executionId, "success", Map.of("records", records));
-            // 从节点发起的调试执行不污染流程的累计运行统计
-            if (!isNodeTest(execution)) {
-                updateFlowStats(flow, records);
-            }
         } catch (Exception e) {
             String error = e.getMessage() == null ? e.toString() : e.getMessage();
             markFailed(execution, error);
@@ -641,7 +670,7 @@ public class ExecutionService {
             }
             long duration = System.currentTimeMillis() - start;
 
-            executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
+            persistence.saveNodeRecord(new ExecutionNode(IdUtil.next(), executionId, node.id(),
                     title, node.type(), node.nodeVersion(), "SUCCESS", duration,
                     previewJson(input), previewJson(output), null, 0));
             logs.forEach(line -> writeLog(executionId, node.id(), "INFO", line));
@@ -655,7 +684,7 @@ public class ExecutionService {
             return new NodeResult(false, output);
         } catch (WaitSignal signal) {
             long duration = System.currentTimeMillis() - start;
-            executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
+            persistence.saveNodeRecord(new ExecutionNode(IdUtil.next(), executionId, node.id(),
                     title, node.type(), node.nodeVersion(), "WAITING", duration,
                     previewJson(input), null, signal.getMessage(), 0));
             Map<String, Object> snap = new LinkedHashMap<>();
@@ -670,7 +699,7 @@ public class ExecutionService {
             snap.put("nodeInput", input);
             LocalDateTime until = LocalDateTime.now().plusNanos(signal.waitMillis() * 1_000_000L);
             String untilText = until.format(TIME_FORMAT);
-            executions.saveWait(new WaitState(IdUtil.prefix("WAIT"), executionId,
+            persistence.saveWaitState(new WaitState(IdUtil.prefix("WAIT"), executionId,
                     untilText, nodeIndex + 1, JsonUtil.stringify(snap), node.id(), now()));
             updateStatus(execution, "WAITING", null, recordsRef[0]);
             writeLog(executionId, node.id(), "INFO",
@@ -680,7 +709,7 @@ public class ExecutionService {
         } catch (Exception e) {
             long duration = System.currentTimeMillis() - start;
             String error = e.getMessage() == null ? e.toString() : e.getMessage();
-            executions.saveNode(new ExecutionNode(IdUtil.next(), executionId, node.id(),
+            persistence.saveNodeRecord(new ExecutionNode(IdUtil.next(), executionId, node.id(),
                     title, node.type(), node.nodeVersion(), "FAILED", duration,
                     previewJson(input), null, error, 0));
             if (e instanceof NodeLogException nle) {
@@ -755,44 +784,28 @@ public class ExecutionService {
     }
 
     private void markFailed(Execution execution, String error) {
-        updateStatus(execution, "FAILED", error, 0L);
-        writeLog(execution.id(), null, "ERROR", "执行失败：" + error);
+        long seq = executions.maxSeq(execution.id()) + 1;
+        persistence.markFailed(execution, error, seq);
         bus.publish(execution.id(), "failed", Map.of("error", error));
     }
 
     private void updateStatus(Execution e, String status, String error, long records) {
-        Execution updated = new Execution(e.id(), e.flowId(), e.flowVersion(), e.triggerType(),
-                status, e.startTime(), now(), records > 0 ? records : e.records(), error,
-                e.idempotencyKey());
-        executions.updateExecution(updated);
-    }
-
-    /** 刷新流程的累计采集量与最近运行时间。 */
-    private void updateFlowStats(Flow flow, long records) {
-        // 只更新统计字段：调度器在提交执行前已推进 next_run，整行覆盖会把它回退成旧值。
-        flowsRepo.updateFlowStats(flow.id(), now(), flow.records() + records);
-        executions.saveMetric(now(), flow.id(), null,
-                JsonUtil.stringify(Map.of("projectId", flow.projectId() == null ? "" : flow.projectId())),
-                JsonUtil.stringify(Map.of("records", records)));
+        persistence.updateExecutionStatus(e, status, error, records);
     }
 
     /**
      * 写执行日志。
      *
-     * <p>整体级日志的 nodeId 为空串而非 null：早期版本用 {@code Map.of} 组装带 null 的负载会抛 NPE，
-     * 导致运行接口 500，这里统一做空值规范化。</p>
+     * <p>序号分配与落库在 {@link ExecutionPersistenceService} 的短事务里完成，
+     * 这里只负责把落库结果广播给前端。</p>
      */
     private void writeLog(String executionId, String nodeId, String level, String message) {
+        // 先读出序号再进入写事务，避免 SQLite 的事务内锁升级死锁
         long seq = executions.maxSeq(executionId) + 1;
-        String safeNodeId = nodeId == null ? "" : nodeId;
-        String safeLevel = level == null ? "INFO" : level;
-        String safeMessage = message == null ? "" : message;
-        ExecutionLog entry = new ExecutionLog(IdUtil.next(), executionId, safeNodeId, seq,
-                safeLevel, safeMessage, now());
-        executions.saveLog(entry);
+        ExecutionLog entry = persistence.appendLog(executionId, nodeId, level, message, seq);
         bus.publish(executionId, "log", Map.of(
-                "seq", seq, "level", safeLevel, "nodeId", safeNodeId,
-                "message", safeMessage, "ts", entry.ts()));
+                "seq", entry.seq(), "level", entry.level(), "nodeId", entry.nodeId(),
+                "message", entry.message(), "ts", entry.ts()));
     }
 
     /**
@@ -801,6 +814,7 @@ public class ExecutionService {
      * <p>只认最近 {@link #runningStaleMs} 内开始的 RUNNING。进程被强制结束时留下的历史
      * RUNNING 记录永远不会自行变成终态，若不加时间过滤，会让该流程之后所有定时触发都被跳过。</p>
      */
+    @Transactional(readOnly = true)
     public boolean hasRunning(String flowId) {
         String cutoff = LocalDateTime.now().minus(Duration.ofMillis(runningStaleMs))
                 .format(TIME_FORMAT);
@@ -814,6 +828,7 @@ public class ExecutionService {
      *
      * @return 本次标记失败的记录数
      */
+    @Transactional
     public int failStaleRunning() {
         String cutoff = LocalDateTime.now().minus(Duration.ofMillis(runningStaleMs))
                 .format(TIME_FORMAT);
@@ -822,6 +837,26 @@ public class ExecutionService {
         int cleaned = executions.failStaleRunning(cutoff, error);
         if (cleaned > 0) {
             log.warn("清理 {} 条卡死的执行记录（RUNNING 超过 {} ms）", cleaned, runningStaleMs);
+        }
+        return cleaned;
+    }
+
+    /**
+     * 把超过 {@link #runningStaleMs} 仍未离开 PENDING 的执行标记为失败。
+     *
+     * <p>正常路径下提交后必定入队，PENDING 只会存在极短时间。这里仅作为兜底：
+     * 进程在提交后、入队前崩溃，或队列已满/关闭时，记录不会永远停在 PENDING 误导排查。
+     * 只清理超过阈值的记录，不会与刚入队、尚未被消费者取走的执行冲突。</p>
+     */
+    @Transactional
+    public int failStalePending() {
+        String cutoff = LocalDateTime.now().minus(Duration.ofMillis(runningStaleMs))
+                .format(TIME_FORMAT);
+        String error = "执行超过 " + (runningStaleMs / 60_000L)
+                + " 分钟仍未入队，判定为投递失败";
+        int cleaned = executions.failStalePending(cutoff, error);
+        if (cleaned > 0) {
+            log.warn("清理 {} 条卡在 PENDING 的执行记录（超过 {} ms）", cleaned, runningStaleMs);
         }
         return cleaned;
     }

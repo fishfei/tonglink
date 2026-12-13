@@ -11,13 +11,9 @@ import cn.tonglink.common.Result;
 import cn.tonglink.model.entity.Execution;
 import cn.tonglink.model.entity.ExecutionLog;
 import cn.tonglink.model.entity.ExecutionNode;
-import cn.tonglink.repository.ExecutionRepository;
-import cn.tonglink.repository.FlowRepository;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import com.fasterxml.jackson.core.type.TypeReference;
 import java.util.List;
 import java.util.Map;
-import com.fasterxml.jackson.core.type.TypeReference;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -29,19 +25,18 @@ import org.springframework.web.bind.annotation.RestController;
  * 执行接口：手动运行、执行列表与详情、节点时间线、日志。
  *
  * <p>{@code POST /flows/{id}/run} 挂在执行模块而不是流程模块，是因为它的核心语义是
- * 「产生一次执行」而非修改流程定义。</p>
+ * 「产生一次执行」而非修改流程定义。所有数据访问与事务均下沉到 Service，
+ * 本类只负责参数校验与结果封装。</p>
  */
 @RestController
 public class ExecutionController {
 
     private final ExecutionService service;
-    private final ExecutionRepository repo;
-    private final FlowRepository flows;
+    private final ExecutionQueryService query;
 
-    public ExecutionController(ExecutionService service, ExecutionRepository repo, FlowRepository flows) {
+    public ExecutionController(ExecutionService service, ExecutionQueryService query) {
         this.service = service;
-        this.repo = repo;
-        this.flows = flows;
+        this.query = query;
     }
 
     /**
@@ -86,7 +81,7 @@ public class ExecutionController {
     public Result<List<Execution>> list(@RequestParam(required = false) String flowId,
                                         @RequestParam(required = false) String status,
                                         @RequestParam(defaultValue = "100") int limit) {
-        return Result.ok(repo.executions(flowId, status, Math.min(Math.max(limit, 1), 1000)));
+        return Result.ok(query.list(flowId, status, limit));
     }
 
     /**
@@ -103,71 +98,27 @@ public class ExecutionController {
                                              @RequestParam(required = false) String timeTo,
                                              @RequestParam(defaultValue = "1") int page,
                                              @RequestParam(defaultValue = "20") int size) {
-        int safePage = Math.max(1, page);
-        int safeSize = Math.min(Math.max(size, 1), 200);
-        long total = repo.count(flowId, status, tag, timeFrom, timeTo);
-        List<Map<String, Object>> items = new ArrayList<>();
-        for (Execution e : repo.executionsPage(flowId, status, safePage, safeSize, tag, timeFrom, timeTo)) {
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("id", e.id());
-            item.put("flowId", e.flowId());
-            item.put("flowVersion", e.flowVersion());
-            item.put("triggerType", e.triggerType());
-            item.put("status", e.status());
-            item.put("startTime", e.startTime());
-            item.put("endTime", e.endTime());
-            item.put("records", e.records());
-            item.put("errorSummary", e.errorSummary());
-            item.put("tags", repo.tags(e.id()));
-            // 优先本次执行的图快照；老记录没有快照时按版本号取当时冻结的发布图。
-            String graph = repo.graph(e.id());
-            if ((graph == null || graph.isBlank()) && e.flowVersion() > 0) {
-                graph = flows.versionGraph(e.flowId(), e.flowVersion());
-            }
-            // 更早的记录既没有快照也没有版本图，退到流程当前图，至少让流程图能展示；
-            // 有快照/版本图时绝不走这一步，避免历史图随编排变化。
-            if (graph == null || graph.isBlank()) {
-                var flow = flows.flow(e.flowId());
-                if (flow != null) graph = flow.graphJson();
-            }
-            item.put("graphJson", graph);
-            items.add(item);
-        }
-        Map<String, Object> data = Map.of(
-                "items", items,
-                "total", total,
-                "page", safePage,
-                "size", safeSize,
-                "totalPages", Math.max(1, (total + safeSize - 1) / safeSize));
-        return Result.ok(data);
+        return Result.ok(query.page(flowId, status, tag, timeFrom, timeTo, page, size));
     }
 
     /** 给执行记录打标签（用于日志检索与列表标识）。 */
     @PostMapping("/api/v1/executions/{id}/tags")
     public Result<List<String>> saveTags(@PathVariable String id,
                                           @RequestBody Map<String, List<String>> body) {
-        if (repo.execution(id) == null) {
-            throw new ApiException(Codes.NOT_FOUND, "执行记录不存在");
-        }
         List<String> tags = body == null ? List.of() : body.getOrDefault("tags", List.of());
-        repo.setTags(id, tags);
-        return Result.ok(repo.tags(id));
+        return Result.ok(query.setTags(id, tags));
     }
 
     /** 执行详情。 */
     @GetMapping("/api/v1/executions/{id}")
     public Result<Execution> get(@PathVariable String id) {
-        Execution e = repo.execution(id);
-        if (e == null) {
-            throw new ApiException(Codes.NOT_FOUND, "执行记录不存在");
-        }
-        return Result.ok(e);
+        return Result.ok(query.get(id));
     }
 
     /** 节点时间线（兼容旧调用，不含大 I/O 的分页请走 /nodes/page）。 */
     @GetMapping("/api/v1/executions/{id}/nodes")
     public Result<List<ExecutionNode>> nodes(@PathVariable String id) {
-        return Result.ok(repo.nodes(id));
+        return Result.ok(query.nodes(id));
     }
 
     /**
@@ -180,25 +131,13 @@ public class ExecutionController {
     public Result<Map<String, Object>> nodePage(@PathVariable String id,
                                                 @RequestParam(defaultValue = "1") int page,
                                                 @RequestParam(defaultValue = "20") int size) {
-        int safePage = Math.max(1, page);
-        int safeSize = Math.min(Math.max(size, 1), 100);
-        long total = repo.nodeCount(id);
-        return Result.ok(Map.of(
-                "items", repo.nodePage(id, safePage, safeSize),
-                "total", total,
-                "page", safePage,
-                "size", safeSize,
-                "totalPages", Math.max(1, (total + safeSize - 1) / safeSize)));
+        return Result.ok(query.nodePage(id, page, size));
     }
 
     /** 单个节点的输入/输出（写入端已截断为预览），按需加载。 */
     @GetMapping("/api/v1/executions/{id}/nodes/{recordId}/io")
     public Result<ExecutionNode> nodeIo(@PathVariable String id, @PathVariable String recordId) {
-        ExecutionNode node = repo.node(id, recordId);
-        if (node == null) {
-            throw new ApiException(Codes.NOT_FOUND, "节点记录不存在");
-        }
-        return Result.ok(node);
+        return Result.ok(query.node(id, recordId));
     }
 
     /** 执行日志，{@code after} 用于增量拉取。 */
@@ -206,7 +145,7 @@ public class ExecutionController {
     public Result<List<ExecutionLog>> logs(@PathVariable String id,
                                            @RequestParam(defaultValue = "0") long after,
                                            @RequestParam(defaultValue = "500") int limit) {
-        return Result.ok(repo.logs(id, after, Math.min(Math.max(limit, 1), 2000)));
+        return Result.ok(query.logs(id, after, limit));
     }
 
     /** 执行日志分页，供日志页分批加载，避免一次渲染上千行。 */
@@ -214,14 +153,6 @@ public class ExecutionController {
     public Result<Map<String, Object>> logPage(@PathVariable String id,
                                                @RequestParam(defaultValue = "1") int page,
                                                @RequestParam(defaultValue = "100") int size) {
-        int safePage = Math.max(1, page);
-        int safeSize = Math.min(Math.max(size, 1), 500);
-        long total = repo.logCount(id);
-        return Result.ok(Map.of(
-                "items", repo.logPage(id, safePage, safeSize),
-                "total", total,
-                "page", safePage,
-                "size", safeSize,
-                "totalPages", Math.max(1, (total + safeSize - 1) / safeSize)));
+        return Result.ok(query.logPage(id, page, size));
     }
 }

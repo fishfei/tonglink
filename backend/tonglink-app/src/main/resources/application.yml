@@ -7,7 +7,9 @@ spring:
   application:
     name: tonglink-studio
   datasource:
-    url: ${DB_URL:jdbc:sqlite:${TONGLINK_DB_PATH:./data/tonglink.db}}
+    # WAL 让读不阻塞写、写不阻塞读；busy_timeout 处理写写竞争。少量写操作仍需串行，但不会再因
+    # 「同一事务先 SELECT 后 UPDATE」的锁升级而直接返回 SQLITE_BUSY（定时任务与消费者并发写时常见）。
+    url: ${DB_URL:jdbc:sqlite:${TONGLINK_DB_PATH:./data/tonglink.db}?busy_timeout=10000&journal_mode=WAL&synchronous=NORMAL}
     username: ${DB_USER:sa}
     password: ${DB_PASSWORD:}
     hikari:

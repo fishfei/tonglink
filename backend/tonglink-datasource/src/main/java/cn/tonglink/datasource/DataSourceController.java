@@ -4,13 +4,10 @@
  */
 package cn.tonglink.datasource;
 
-import cn.tonglink.common.ApiException;
-import cn.tonglink.common.Codes;
 import cn.tonglink.common.JsonUtil;
 import cn.tonglink.common.Result;
 import cn.tonglink.model.entity.DataSource;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -121,25 +118,7 @@ public class DataSourceController {
     /** 导入：兼容「单个 item」与「批量 items」两种文件，重新生成 ID。 */
     @PostMapping("/import")
     public Result<List<Map<String, Object>>> importJson(@RequestBody Map<String, Object> payload) {
-        List<Map<String, Object>> created = new ArrayList<>();
-        Object item = payload.get("item");
-        if (item != null) {
-            Map<String, Object> body = JsonUtil.toMap(item);
-            body.remove("id");
-            created.add(service.view(service.create(body)));
-        }
-        Object items = payload.get("items");
-        if (items instanceof List<?> list) {
-            for (Object each : list) {
-                Map<String, Object> body = JsonUtil.toMap(each);
-                body.remove("id");
-                created.add(service.view(service.create(body)));
-            }
-        }
-        if (created.isEmpty()) {
-            throw new ApiException(Codes.VALIDATION, "未找到可导入的数据源");
-        }
-        return Result.ok(created);
+        return Result.ok(service.importJson(payload));
     }
 
     /** 组装附件响应；文件名用 RFC 5987 编码，兼容中文名。 */

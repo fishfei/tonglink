@@ -5,6 +5,7 @@
 package cn.tonglink.scheduler;
 
 import cn.tonglink.common.JsonUtil;
+import cn.tonglink.common.TransactionSupport;
 import cn.tonglink.execution.ExecutionService;
 import cn.tonglink.model.entity.Flow;
 import cn.tonglink.model.flow.FlowGraph;
@@ -15,6 +16,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -26,10 +28,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 定时调度器：每条流程一个一次性精确 timer，由低频对齐器负责注册与重建。
@@ -55,6 +60,11 @@ public class ScheduleService {
     private final ConcurrentHashMap<String, String> signatures = new ConcurrentHashMap<>();
     private final boolean autoAlign;
     private final long misfireGraceMs;
+
+    /** 通过代理调用自身方法，避免 @Transactional 因类内自调用而失效。 */
+    @Autowired
+    @Lazy
+    private ScheduleService self;
 
     public ScheduleService(FlowRepository flows, ExecutionService executionService,
                            @Value("${tonglink.scheduler.timer-threads:3}") int timerThreads,
@@ -92,12 +102,17 @@ public class ScheduleService {
             if (cleaned > 0) {
                 log.warn("本轮判定 {} 条执行卡死并标记失败", cleaned);
             }
+            // 提交后入队理论上不会留下 PENDING；这里兜底处理进程崩溃/队列拒绝的残留记录
+            int stalePending = executionService.failStalePending();
+            if (stalePending > 0) {
+                log.warn("本轮判定 {} 条执行投递失败并标记失败", stalePending);
+            }
             int resumed = executionService.resumeDue();
             if (resumed > 0) {
                 log.info("本轮恢复 {} 个延时等待中的执行", resumed);
             }
             if (autoAlign) {
-                alignTimers();
+                proxy().alignTimers();
             }
         } catch (Exception e) {
             // 数据库短暂不可用时跳过本轮即可；下一tick会再扫一次。
@@ -110,9 +125,13 @@ public class ScheduleService {
      *
      * <p>公开供集成测试在禁用自动对齐时手动驱动。</p>
      */
+    @Transactional
     public void alignTimers() {
         LocalDateTime now = LocalDateTime.now().withNano(0);
         Set<String> desired = new HashSet<>();
+        // 与 fire() 同理：timer 只在 next_run 认领提交之后注册，避免周期极短时
+        // timer 先于本轮事务提交触发，读到旧值后白白丢弃一次触发。
+        List<Runnable> registrations = new ArrayList<>();
         for (Flow flow : flows.flows()) {
             if (!"active".equals(flow.status())) {
                 continue;
@@ -145,19 +164,26 @@ public class ScheduleService {
             if (signature.equals(signatures.get(flow.id())) && futures.containsKey(flow.id())) {
                 continue;
             }
-            register(flow.id(), next, at, signature);
+            String flowId = flow.id();
+            String registeredNext = next;
+            LocalDateTime registeredAt = at;
+            String registeredSignature = signature;
+            registrations.add(() -> register(flowId, registeredNext, registeredAt, registeredSignature));
         }
         for (String id : new HashSet<>(futures.keySet())) {
             if (!desired.contains(id)) {
                 cancel(id);
             }
         }
+        if (!registrations.isEmpty()) {
+            TransactionSupport.afterCommit(() -> registrations.forEach(Runnable::run));
+        }
     }
 
     private void register(String flowId, String next, LocalDateTime at, String signature) {
         cancel(flowId);
         long delay = Math.max(0L, Duration.between(LocalDateTime.now().withNano(0), at).toMillis());
-        ScheduledFuture<?> future = timers.schedule(() -> fire(flowId, next), delay,
+        ScheduledFuture<?> future = timers.schedule(() -> proxy().fire(flowId, next), delay,
                 TimeUnit.MILLISECONDS);
         futures.put(flowId, future);
         signatures.put(flowId, signature);
@@ -171,6 +197,7 @@ public class ScheduleService {
      * @param flowId       流程 ID
      * @param expectedNext 注册 timer 时读到的 next_run 值
      */
+    @Transactional
     public void fire(String flowId, String expectedNext) {
         try {
             Flow current = flows.flow(flowId);
@@ -215,11 +242,17 @@ public class ScheduleService {
                 log.info("流程 {} 上一轮仍在执行，跳过本次定时触发", flowId);
             } else {
                 String idempotencyKey = "schedule:" + flowId + ":" + expectedNext;
+                // submit 在本事务内落库 PENDING，并把入队推迟到提交后（见 ExecutionService.dispatch）；
+                // 这样「认领 next_run + 创建执行记录」是原子的，消费者也只会在提交后看到记录。
                 executionService.submit(flowId, "schedule", idempotencyKey);
             }
-            scheduleNext(flowId, current, next);
-        } catch (Exception e) {
+            // 下一次 timer 必须等本轮事务提交后再注册：否则 next_run 尚未落库，
+            // 周期很短时 timer 可能先于提交触发，读到旧值后白白丢弃一次触发。
+            TransactionSupport.afterCommit(() -> scheduleNext(flowId, current, next));
+        } catch (RuntimeException e) {
+            // 让事务回滚：认领了 next_run 却没提交执行时，必须把时钟退回给其他实例重试
             log.warn("流程 {} 定时触发失败：{}", flowId, e.getMessage());
+            throw e;
         }
     }
 
@@ -315,6 +348,11 @@ public class ScheduleService {
         } catch (NumberFormatException e) {
             return fallback;
         }
+    }
+
+    /** Spring 环境下走代理以启用事务；测试里手工 new 出来的实例回退到自身。 */
+    private ScheduleService proxy() {
+        return self == null ? this : self;
     }
 
     @PreDestroy

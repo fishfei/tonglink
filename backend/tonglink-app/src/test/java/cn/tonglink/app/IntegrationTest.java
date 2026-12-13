@@ -13,6 +13,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import cn.tonglink.ai.AiService;
+import cn.tonglink.common.TransactionSupport;
 import cn.tonglink.execution.ExecutionService;
 import cn.tonglink.repository.FlowRepository;
 import cn.tonglink.scheduler.ScheduleService;
@@ -32,6 +33,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -53,6 +57,8 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 端到端集成测试：登录 → 建流程 → 执行 → 日志 → 统计 → AI 生成。
@@ -88,13 +94,16 @@ class IntegrationTest {
     @Autowired
     private AiService aiService;
 
+    @Autowired
+    private PlatformTransactionManager txManager;
+
     private final ObjectMapper json = new ObjectMapper();
 
     /** 每个测试类使用唯一数据库文件，避免上次运行残留数据。 */
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry registry) {
         Path db = Path.of("target", "it-" + System.nanoTime() + ".db").toAbsolutePath();
-        registry.add("spring.datasource.url", () -> "jdbc:sqlite:" + db);
+        registry.add("spring.datasource.url", () -> "jdbc:sqlite:" + db + "?busy_timeout=10000&journal_mode=WAL&synchronous=NORMAL");
         registry.add("tonglink.scheduler.interval-ms", () -> "3600000");
         // 测试里禁用自动对齐，避免种子流程注册 timer 干扰用例；手动调用 alignTimers/fire 驱动。
         registry.add("tonglink.scheduler.enabled", () -> "false");
@@ -184,6 +193,95 @@ class IntegrationTest {
         assertThat(jdbc.queryForObject(
                 "SELECT next_run FROM flow_definition WHERE id=?", String.class, id))
                 .isNotEqualTo(next);
+    }
+
+    /**
+     * 提交后回调必须晚于数据库提交：入队时消费者要能读到完整的执行记录。
+     * 这里用独立连接查询，模拟队列消费者看到的是已提交数据而非当前事务的未提交视图。
+     */
+    @Test
+    void 提交后回调能看见已提交记录() throws Exception {
+        String id = "FLOW-TX-VISIBLE-TEST";
+        AtomicReference<Boolean> visible = new AtomicReference<>();
+        new TransactionTemplate(txManager).executeWithoutResult(status -> {
+            insertNamedFlow(id, "事务可见性测试");
+            TransactionSupport.afterCommit(() -> {
+                try (Connection connection = dataSource.getConnection();
+                     PreparedStatement ps = connection.prepareStatement(
+                             "SELECT COUNT(*) FROM flow_definition WHERE id=?")) {
+                    ps.setString(1, id);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        rs.next();
+                        visible.set(rs.getInt(1) == 1);
+                    }
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            // 回调在事务内绝不能提前执行
+            assertThat(visible.get()).isNull();
+        });
+        assertThat(visible.get()).isTrue();
+    }
+
+    /** 回调内再次注册回调必须立即执行，否则会被 Spring 静默丢弃，入队就永远不发生。 */
+    @Test
+    void 嵌套提交后回调不会丢失() {
+        List<String> order = new CopyOnWriteArrayList<>();
+        new TransactionTemplate(txManager).executeWithoutResult(status -> {
+            TransactionSupport.afterCommit(() -> {
+                order.add("outer");
+                TransactionSupport.afterCommit(() -> order.add("inner"));
+            });
+            assertThat(order).isEmpty();
+        });
+        assertThat(order).containsExactly("outer", "inner");
+    }
+
+    /** 定时触发必须走「提交后入队」，执行记录不能永远停在 PENDING。 */
+    @Test
+    void 定时触发不会卡在PENDING() throws Exception {
+        String id = "FLOW-NO-PENDING-TEST";
+        String next = LocalDateTime.now().withNano(0).plusSeconds(1).toString();
+        insertScheduledFlow(id, next);
+
+        scheduleService.alignTimers();
+        Thread.sleep(4000);
+
+        List<String> statuses = jdbc.queryForList(
+                "SELECT status FROM execution WHERE flow_id=?", String.class, id);
+        assertThat(statuses).isNotEmpty();
+        assertThat(statuses).doesNotContain("PENDING");
+    }
+
+    /** 进程崩溃/队列拒绝留下的 PENDING 会被兜底清理，且不影响刚入队的记录。 */
+    @Test
+    void 过期PENDING兜底只清理老记录() throws Exception {
+        String id = "FLOW-STALE-PENDING-TEST";
+        insertScheduledFlow(id, LocalDateTime.now().withNano(0).plusMinutes(10).toString());
+
+        java.time.format.DateTimeFormatter fmt =
+                java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS");
+        String oldStart = LocalDateTime.now().minusDays(2).format(fmt);
+        String freshStart = LocalDateTime.now().format(fmt);
+        String insert = """
+                INSERT INTO execution(id,flow_id,flow_version,trigger_type,status,start_time,end_time,
+                                      records,error_summary,idempotency_key)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                """;
+        jdbc.update(insert, "EXEC-PENDING-OLD", id, 1, "schedule", "PENDING",
+                oldStart, null, 0L, null, null);
+        jdbc.update(insert, "EXEC-PENDING-NEW", id, 1, "schedule", "PENDING",
+                freshStart, null, 0L, null, null);
+
+        executionService.failStalePending();
+
+        assertThat(jdbc.queryForObject(
+                "SELECT status FROM execution WHERE id=?", String.class, "EXEC-PENDING-OLD"))
+                .isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject(
+                "SELECT status FROM execution WHERE id=?", String.class, "EXEC-PENDING-NEW"))
+                .isEqualTo("PENDING");
     }
 
     /** 执行结束刷新统计时不能把调度器已推进的 next_run 写回旧值。 */

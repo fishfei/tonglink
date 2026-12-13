@@ -28,6 +28,7 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * AI 能力：自然语言生成流程、执行失败诊断、数据异常问答。
@@ -91,6 +92,7 @@ public class AiService {
      * @param projectId 归属项目，空则落到默认项目
      * @return {@code {flow, source, explanation}}；flow 符合前端可直接渲染的图结构
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> generateFlow(String prompt, String projectId) {
         AiSettingsService.EffectiveConfig config = settings.effective();
         if (config.enabled()) {
@@ -183,6 +185,7 @@ public class AiService {
      * @param executionId 执行 ID
      * @return {@code {severity, rootCause, evidence[], steps[]}}
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> diagnose(String executionId) {
         Execution execution = executions.execution(executionId);
         if (execution == null) {
@@ -312,6 +315,7 @@ public class AiService {
      * @param question 用户问题
      * @return {@code {answer, source}}
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> ask(String question) {
         RuntimeContext context = buildContext();
         AiSettingsService.EffectiveConfig config = settings.effective();
@@ -337,6 +341,7 @@ public class AiService {
      * <p>模型不可用或流中途失败时追加一段本地规则回答，保证用户始终拿得到结果。
      * 返回的 map 描述实际来源，供前端展示标签。</p>
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> askStream(String question, Consumer<String> onDelta) {
         RuntimeContext context = buildContext();
         AiSettingsService.EffectiveConfig config = settings.effective();

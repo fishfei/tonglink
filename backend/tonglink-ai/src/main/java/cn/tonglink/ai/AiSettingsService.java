@@ -16,6 +16,7 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * AI 设置：负责持久化、厂商预设、密钥掩码与「生效配置」解析。
@@ -49,6 +50,7 @@ public class AiSettingsService {
      *
      * <p>每次调用都重新读库，保证保存后即时生效，无需重启应用。</p>
      */
+    @Transactional(readOnly = true)
     public EffectiveConfig effective() {
         String provider = repo.activeProvider();
         if (LOCAL.equalsIgnoreCase(provider)) {
@@ -72,6 +74,7 @@ public class AiSettingsService {
      * <p>顶层仍保留当前生效厂商的 provider/endpoint/model/apiKeyMask，方便只看「当前生效」
      * 的调用方；各厂商的完整列表在 {@code configs} 里，切换厂商时前端据此回显各自的密钥。</p>
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> view() {
         EffectiveConfig active = effective();
 
@@ -121,6 +124,7 @@ public class AiSettingsService {
      *
      * <p>apiKey 为空或掩码占位符时保留「该厂商」原密钥，绝不拿别的厂商的 Key 来补。</p>
      */
+    @Transactional
     public void save(Map<String, Object> body) {
         String provider = str(body.get("provider")).trim();
         if (provider.isBlank()) {
@@ -152,6 +156,7 @@ public class AiSettingsService {
     }
 
     /** 恢复为未配置：清空所有厂商配置及生效标记，回退到本地规则引擎。 */
+    @Transactional
     public void clear() {
         repo.clearAll();
         log.info("AI 设置已清空，回退到本地规则引擎");

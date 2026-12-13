@@ -196,11 +196,23 @@ backend/
 | 层 | 职责 | 命名 |
 |---|---|---|
 | 接口层 | HTTP 入参校验、权限注解、DTO 转换 | `XxxController` |
-| 应用层 | 用例编排、事务边界、领域事件发布 | `XxxApplicationService` |
-| 领域层 | 实体、值对象、业务规则（如 DAG 校验） | `XxxDomainService` / `model/` |
+| 应用层 | 用例编排、事务边界、领域事件发布 | `XxxService` |
+| 领域层 | 实体、值对象、业务规则（如 DAG 校验） | `model/` + Service 中的规则方法 |
 | 基础设施层 | 数据库、队列、外部系统调用 | `repository/` / `gateway/` |
 
 **不把业务逻辑写进 Controller**，也不让领域层依赖 Spring 注解以外的框架细节。
+
+**事务与数据访问约定（强制）：**
+
+- Controller **禁止**注入或调用 `Repository` / `JdbcTemplate`，只能调用 `Service`；参数校验与结果封装之外的逻辑一律下沉。
+- 所有事务边界通过 Service 层的 `@Transactional` 声明：写操作用 `@Transactional`，只读数据库聚合用 `@Transactional(readOnly = true)`；Repository 与 Controller 上不出现事务注解。
+- **只访问内存的方法不加事务**：内存注册表查询（`NodeRegistry.definitions/definition/runtimeFor/available/market`、凭据类型目录）、入参对象的纯转换（`DataSourceService.view`、`AiSettingsService.presets`）等不碰数据库的方法不声明 `@Transactional`，避免无意义地占用连接。
+- **类内自调用的判定**：调用方本身已持有同传播事务时，被调方法（如 `FlowService.get`、`ExecutionPersistenceService.appendLog`、`DataSourceService.create`）的注解即便因自调用被忽略，也仍在同一事务内，属于安全且期望的行为，无需改造。真正危险的是「事务方法把异常 catch 在事务内部」——异常被吞掉后 Spring 会误判成功并提交部分写入（如清理只删了子表未删主表）。这类入口（定时清理 `RetentionService.scheduledClean`）必须**不加事务**、只负责吞异常/跳过本轮，并**通过注入的自身代理**调用带事务的实际方法（`@Autowired @Lazy` 自注入 + `proxy()`），让失败整批回滚后再记录日志。定时对齐 `ScheduleService` 同理。
+- 执行引擎不把整个运行循环包成长事务：节点执行含外部 I/O，`ExecutionService` 通过 `ExecutionPersistenceService` 的短事务逐次落库日志、节点记录、断点与状态。
+- SQLite 下事务内「先 SELECT 再 INSERT」可能触发锁升级死锁（`SQLITE_BUSY`）；日志序号等只读计算放在事务外，事务内只做写入。默认连接与集成测试连接均开启 `busy_timeout=10000`、`journal_mode=WAL`、`synchronous=NORMAL`：WAL 让读不阻塞写、写不阻塞读，避免「读写混合事务 + 消费者并发写」在提交时报 `JDBC commit failed`；`busy_timeout` 只处理写写竞争，不能替代 WAL。
+- **提交后再投递（commit-then-enqueue）**：执行记录必须与「认领 `next_run`」在同一事务里落库，但队列投递、SSE 广播、下一次 timer 注册都通过 `TransactionSupport.afterCommit` 推迟到提交之后。若在事务内直接入队，消费者会先于提交读到记录，执行永远停在 `PENDING`。`alignTimers()` / `fire()` / `resumeDue()` / `submit()` 均遵循该约定。
+- `afterCommit` 回调里**禁止数据库写入**：Spring 触发回调时事务同步仍处于激活状态、数据库连接仍绑定在线程上，此时的写入会错误地加入正在收尾的事务，提交行为不确定。需要落库的动作必须放在注册回调之前；回调内只允许入队、广播、注册 timer 等纯内存操作。`TransactionSupport` 用 ThreadLocal 保证回调内再次注册的动作立即执行，因为 Spring 只触发注册时的回调快照，嵌套注册的回调会被静默丢弃。
+- 入队失败（队列满/关闭）不在回调里写库，由 `ScheduleService.tick()` 调用 `ExecutionService.failStalePending()` 做兜底：超过 `running-stale-ms` 仍为 `PENDING` 的记录标记为 `FAILED` 并写明原因，不会无限期停在 `PENDING` 误导排查。正常路径下 `PENDING` 只存在事务提交到入队之间的极短时间。
 
 ### 3.3 核心 API（REST /api/v1）
 
@@ -389,7 +401,7 @@ sequenceDiagram
 ### 6.2 关键机制
 
 - **队列**：`ExecutionQueue` 两个实现。进程内实现基于阻塞队列 + 数据库持久化，单进程即可跑全部功能；Redis Stream 实现用消费组 `XREADGROUP` + `XACK`，崩溃后由 `XAUTOCLAIM` 接管 Pending 消息，配合 `idempotencyKey` 防重复执行。
-- **触发方式**：手动运行直接入队；定时由 `ScheduleService` 扫描 `next_run` 入队；`overlapPolicy` 支持 `SKIP`（跳过本次）/ `QUEUE`（排队）/ `ALLOW`（并发），进程内用锁与数据库状态判断，队列模式用 Redis 锁 + 计数器。
+- **触发方式**：手动运行落库 PENDING 后入队；定时由 `ScheduleService` 以 `next_run` 条件认领，先把认领结果与 PENDING 执行记录在同一事务提交，再投递队列并注册下一次 timer（见 3.2 提交后再投递）；`overlapPolicy` 支持 `SKIP`（跳过本次）/ `QUEUE`（排队）/ `ALLOW`（并发），进程内用锁与数据库状态判断，队列模式用 Redis 锁 + 计数器。
 - **DAG 调度**：拓扑排序后逐层执行；无依赖的分支可配置并行（`parallelism` 默认 4）；条件节点按表达式决定后续分支是否跳过。
 - **重试**：节点 Schema 中声明 `retry: { maxAttempts, backoffMs }`；重试间隔指数退避；只有 `FAILED` 且可重试的错误才重试。
 - **超时**：流程级、节点级、Runner 级三层超时，任一触发即标记 `TIMEOUT` 并释放资源。

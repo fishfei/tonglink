@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 节点注册中心。
@@ -185,7 +186,7 @@ public class NodeRegistry {
         return result;
     }
 
-    /** 全部节点定义，按 type、subtype 排序，保证前端分组稳定。 */
+    /** 全部节点定义，按 type、subtype 排序，保证前端分组稳定（纯内存注册表）。 */
     public List<NodeDefinition> definitions() {
         return definitions.values().stream()
                 .sorted(Comparator.comparing(NodeDefinition::type).thenComparing(NodeDefinition::subtype))
@@ -205,13 +206,14 @@ public class NodeRegistry {
         return def;
     }
 
-    /** 节点包安装后的真实运行时配置；未安装的节点返回空 Map。 */
+    /** 节点包安装后的真实运行时配置；未安装的节点返回空 Map（纯内存注册表）。 */
     public Map<String, Object> runtimeFor(String type, String subtype) {
         Map<String, Object> runtime = runtimes.get(type + ":" + subtype);
         return runtime == null ? Map.of() : runtime;
     }
 
     /** 已安装的扩展包及其运行时摘要，供节点管理页展示。 */
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> installedPackages() {
         List<Map<String, Object>> result = new ArrayList<>();
         for (NodePackage pkg : repo.nodePackages()) {
@@ -242,7 +244,7 @@ public class NodeRegistry {
         return definitions();
     }
 
-    /** 可安装的扩展节点列表。 */
+    /** 可安装的扩展节点列表（纯内存目录）。 */
     public List<Map<String, Object>> market() {
         return market;
     }
@@ -252,6 +254,7 @@ public class NodeRegistry {
      *
      * @param packageId 市场条目的 key
      */
+    @Transactional
     public List<NodeDefinition> install(String packageId) {
         Map<String, Object> item = market.stream()
                 .filter(m -> packageId != null && packageId.equals(String.valueOf(m.get("key"))))
@@ -275,6 +278,7 @@ public class NodeRegistry {
      * @param manifest  清单
      * @param packageId 包标识，为空时取清单中的 id
      */
+    @Transactional
     public List<NodeDefinition> installManifest(Map<String, Object> manifest, String packageId) {
         String id = packageId == null || packageId.isBlank()
                 ? str(manifest.get("id"), IdUtil.prefix("PKG"))
@@ -287,6 +291,7 @@ public class NodeRegistry {
     }
 
     /** 卸载节点包：可按 packageId 或节点 subtype 删除，并重建扩展节点注册表。 */
+    @Transactional
     public void uninstall(String packageId) {
         String target = repo.nodePackages().stream()
                 .filter(p -> p.packageId().equals(packageId) || manifestHasSubtype(p, packageId))

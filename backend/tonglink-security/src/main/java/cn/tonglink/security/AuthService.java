@@ -14,6 +14,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 登录与当前用户信息。
@@ -42,6 +43,7 @@ public class AuthService {
      * @return 含 token / username / role / displayName 的登录结果
      * @throws ApiException 账号不存在、被禁用或密码错误时返回 401
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> login(String username, String password) {
         UserAccount user = users.findByUsername(username == null ? "" : username.trim());
         if (user == null || !user.enabled() || !passwordMatches(user, password)) {
@@ -65,6 +67,7 @@ public class AuthService {
      *
      * @throws ApiException 未登录时返回 401
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> current() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth == null || !auth.isAuthenticated()) {

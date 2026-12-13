@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 流程业务逻辑：CRUD、DAG 校验、拓扑排序、版本发布、导入。
@@ -45,6 +46,7 @@ public class FlowService {
     }
 
     /** 按项目过滤流程；{@code projectId} 为空时返回全部。 */
+    @Transactional(readOnly = true)
     public List<Flow> list(String projectId) {
         return projectId == null || projectId.isBlank() ? repo.flows() : repo.flowsByProject(projectId);
     }
@@ -54,6 +56,7 @@ public class FlowService {
      *
      * @throws ApiException 不存在时返回 404
      */
+    @Transactional(readOnly = true)
     public Flow get(String id) {
         Flow f = repo.flow(id);
         if (f == null) {
@@ -68,6 +71,7 @@ public class FlowService {
      * <p>兼容三种入参：{@code graph}（对象）、{@code graphJson}（字符串）、都不传（空图）。
      * 早期版本忽略了 graph 字段导致「创建后图丢失」，这里显式处理。</p>
      */
+    @Transactional
     public Flow create(Map<String, Object> body) {
         String projectId = str(body.get("projectId"), "");
         if (projectId.isBlank()) {
@@ -86,6 +90,7 @@ public class FlowService {
     /**
      * 更新流程。保存草稿不校验图结构，保证编辑过程可随时落盘。
      */
+    @Transactional
     public Flow update(String id, Map<String, Object> body) {
         Flow old = get(id);
         // 只改名称/状态时不应把已有图覆盖成空图，因此这里不允许生成空图
@@ -113,6 +118,7 @@ public class FlowService {
     }
 
     /** 删除流程。 */
+    @Transactional
     public void delete(String id) {
         get(id);
         repo.deleteFlow(id);
@@ -124,6 +130,7 @@ public class FlowService {
      * @return 新版本记录
      * @throws ApiException 图非法时返回 422，消息中列出全部问题
      */
+    @Transactional
     public FlowVersion publish(String id) {
         Flow f = get(id);
         FlowGraph graph = JsonUtil.parse(f.graphJson(), FlowGraph.class);
@@ -145,6 +152,7 @@ public class FlowService {
      * <p>发布快照与版本历史保留，便于审计；再次发布会在原版本号上递增。
      * 已下线流程仍可从页面手动点「运行」来验证草稿。</p>
      */
+    @Transactional
     public Flow unpublish(String id) {
         Flow f = get(id);
         // 只有当前处于发布态的流程才允许下线；草稿/已下线流程重复下线没有意义
@@ -159,6 +167,7 @@ public class FlowService {
     }
 
     /** 版本历史，最新在前。 */
+    @Transactional(readOnly = true)
     public List<FlowVersion> versions(String id) {
         return repo.versions(id);
     }
@@ -295,6 +304,7 @@ public class FlowService {
      *
      * @param payload 兼容 {@code {flow:{...}}} 与 {@code {item:{...}}} 两种导出格式
      */
+    @Transactional
     public Flow importFlow(Map<String, Object> payload) {
         Object raw = payload.get("flow") != null ? payload.get("flow") : payload.get("item");
         if (raw == null) {

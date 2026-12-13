@@ -39,6 +39,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 外部消息触发器：把已发布流程中的 Kafka / MQTT 触发节点变成长期订阅。
@@ -67,6 +68,7 @@ public class ExternalTriggerService {
 
     /** 周期性对齐「已发布流程中的触发节点」与「运行中的订阅」。 */
     @Scheduled(fixedDelayString = "${tonglink.scheduler.interval-ms:5000}")
+    @Transactional(readOnly = true)
     public void reconcile() {
         try {
             reconcileInternal();

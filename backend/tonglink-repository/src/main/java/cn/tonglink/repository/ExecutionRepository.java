@@ -157,6 +157,18 @@ public class ExecutionRepository {
     }
 
     /**
+     * 把超过截止时间仍处于 PENDING 的执行标记为失败（入队丢失/进程崩溃兜底）。
+     *
+     * @return 被标记失败的记录数
+     */
+    public int failStalePending(String cutoff, String error) {
+        return jdbc.update("""
+                UPDATE execution SET status='FAILED', end_time=?, error_summary=?
+                WHERE status='PENDING' AND start_time<?
+                """, LocalDateTime.now().withNano(0).toString(), error, cutoff);
+    }
+
+    /**
      * 按条件统计执行记录总数，供分页控件计算总页数。
      */
     public long count(String flowId, String status) {

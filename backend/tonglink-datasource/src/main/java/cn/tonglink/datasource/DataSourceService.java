@@ -17,10 +17,12 @@ import java.net.HttpURLConnection;
 import java.net.URI;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 数据源业务逻辑：连接参数与认证凭据统一维护，并提供连通性测试。
@@ -47,11 +49,13 @@ public class DataSourceService {
     }
 
     /** 全部数据源。 */
+    @Transactional(readOnly = true)
     public List<DataSource> list() {
         return repo.sources();
     }
 
     /** 按 ID 取数据源，不存在时返回 404。 */
+    @Transactional(readOnly = true)
     public DataSource get(String id) {
         DataSource s = repo.source(id);
         if (s == null) {
@@ -61,6 +65,7 @@ public class DataSourceService {
     }
 
     /** 新建数据源：类别与协议由所选类型唯一决定，不再让用户重复填写。 */
+    @Transactional
     public DataSource create(Map<String, Object> body) {
         String id = str(body.get("id"), IdUtil.prefix("DS"));
         String now = repo.now();
@@ -84,6 +89,7 @@ public class DataSourceService {
     }
 
     /** 更新数据源；保留创建时间与最近测试时间。 */
+    @Transactional
     public DataSource update(String id, Map<String, Object> body) {
         DataSource old = get(id);
         String credentialType = body.containsKey("credentialType")
@@ -108,14 +114,44 @@ public class DataSourceService {
     }
 
     /** 删除数据源，节点中引用它的配置会失去凭据并明确报错。 */
+    @Transactional
     public void delete(String id) {
         get(id);
         repo.deleteSource(id);
     }
 
     /**
+     * 导入数据源：兼容「单个 item」与「批量 items」两种文件，重新生成 ID。
+     *
+     * <p>整批导入放在同一事务里，避免中途失败留下半份数据。</p>
+     */
+    @Transactional
+    public List<Map<String, Object>> importJson(Map<String, Object> payload) {
+        List<Map<String, Object>> created = new ArrayList<>();
+        Object item = payload.get("item");
+        if (item != null) {
+            Map<String, Object> body = JsonUtil.toMap(item);
+            body.remove("id");
+            created.add(view(create(body)));
+        }
+        Object items = payload.get("items");
+        if (items instanceof List<?> list) {
+            for (Object each : list) {
+                Map<String, Object> body = JsonUtil.toMap(each);
+                body.remove("id");
+                created.add(view(create(body)));
+            }
+        }
+        if (created.isEmpty()) {
+            throw new ApiException(Codes.VALIDATION, "未找到可导入的数据源");
+        }
+        return created;
+    }
+
+    /**
      * 取数据源中解密后的凭据字段，供执行器使用；没有凭据时返回空 Map。
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> credentialFields(String id) {
         if (id == null || id.isBlank()) {
             return Map.of();
@@ -140,6 +176,7 @@ public class DataSourceService {
      * 数据源的完整连接字段：类型表单里的连接/认证参数优先，再叠加节点专用附加参数。
      * 执行器统一从这里取，避免各自去解析 config_json 与 credential_json。
      */
+    @Transactional(readOnly = true)
     public Map<String, Object> connectionFields(String id) {
         DataSource s = repo.source(id);
         if (s == null) {
@@ -195,8 +232,7 @@ public class DataSourceService {
         };
     }
 
-    /** 数据源视图：连接参数原样返回，凭据里的密码字段只给掩码。 */
-
+    /** 数据源视图：连接参数原样返回，凭据里的密码字段只给掩码（纯内存转换，不涉及数据库）。 */
     public Map<String, Object> view(DataSource s) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("id", s.id());
@@ -221,7 +257,7 @@ public class DataSourceService {
         return out;
     }
 
-    /** 凭据类型目录，供前端数据源抽屉按类型渲染差异化表单。 */
+    /** 凭据类型目录，供前端数据源抽屉按类型渲染差异化表单（内存注册表，不涉及数据库）。 */
     public List<Map<String, Object>> credentialTypes() {
         return credentialTypes.list();
     }
