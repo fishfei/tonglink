@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 import request from '../api'
+import { downloadFile } from '../utils/download'
 
 const list = ref<any[]>([])
 const credentialTypes = ref<any[]>([])
@@ -180,16 +181,7 @@ async function importFile(event: any) {
 }
 
 function download(path: string) {
-  const token = localStorage.getItem('tls_token')
-  fetch(path, { headers: { Authorization: `Bearer ${token}` } })
-    .then(r => r.blob())
-    .then(blob => {
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = path.split('/').pop() || 'export.json'
-      a.click()
-      URL.revokeObjectURL(a.href)
-    })
+  downloadFile(path, 'export.json').catch((e: any) => ElMessage.error(e.message || '下载失败'))
 }
 
 onMounted(load)

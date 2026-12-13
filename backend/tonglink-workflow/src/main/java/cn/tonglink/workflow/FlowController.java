@@ -4,6 +4,7 @@
  */
 package cn.tonglink.workflow;
 
+import cn.tonglink.common.DownloadUtil;
 import cn.tonglink.common.JsonUtil;
 import cn.tonglink.common.Result;
 import cn.tonglink.model.entity.Flow;
@@ -99,7 +100,7 @@ public class FlowController {
         payload.put("project", Map.of("id", f.projectId() == null ? "" : f.projectId()));
         payload.put("flow", JsonUtil.parse(f.graphJson(), Map.class));
         return ResponseEntity.ok()
-                .header("Content-Disposition", "attachment; filename*=UTF-8''" + safeName(f.name()) + ".json")
+                .header("Content-Disposition", DownloadUtil.attachment(safeName(f.name()) + ".json"))
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(JsonUtil.stringify(payload).getBytes(StandardCharsets.UTF_8));
     }

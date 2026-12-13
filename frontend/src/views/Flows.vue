@@ -20,6 +20,7 @@ import request from '../api'
 import { useAppStore } from '../stores'
 import { filterDatasources } from '../utils/graph'
 import { renderMarkdown } from '../utils/markdown'
+import { downloadFile } from '../utils/download'
 import { NOTE_COLORS, noteColorToHex, resolveNoteTheme } from '../utils/noteColor'
 
 /**
@@ -1501,15 +1502,7 @@ function onDrop(event: DragEvent) {
 }
 
 function download(path: string) {
-  fetch(path, { headers: { Authorization: `Bearer ${localStorage.getItem('tls_token')}` } })
-    .then(r => r.blob())
-    .then(blob => {
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = path.split('/').pop() || 'flow.json'
-      a.click()
-      URL.revokeObjectURL(a.href)
-    })
+  downloadFile(path, 'flow.json').catch((e: any) => notifyError(e.message || '下载失败'))
 }
 
 async function importFlow(event: any) {

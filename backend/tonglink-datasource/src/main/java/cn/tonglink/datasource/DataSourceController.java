@@ -4,6 +4,7 @@
  */
 package cn.tonglink.datasource;
 
+import cn.tonglink.common.DownloadUtil;
 import cn.tonglink.common.JsonUtil;
 import cn.tonglink.common.Result;
 import cn.tonglink.model.entity.DataSource;
@@ -121,10 +122,10 @@ public class DataSourceController {
         return Result.ok(service.importJson(payload));
     }
 
-    /** 组装附件响应；文件名用 RFC 5987 编码，兼容中文名。 */
+    /** 组装附件响应；文件名按 RFC 6266 编码，兼容中文名。 */
     private ResponseEntity<byte[]> download(String filename, String json) {
         return ResponseEntity.ok()
-                .header("Content-Disposition", "attachment; filename*=UTF-8''" + filename)
+                .header("Content-Disposition", DownloadUtil.attachment(filename))
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(json.getBytes(StandardCharsets.UTF_8));
     }
